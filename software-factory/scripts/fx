@@ -385,6 +385,189 @@ def save_cases_config(a):
         + (" (this repo)" if c["product_repo"] == repo()["full"] else "")
 
 
+# Every setting of a classic branch protection rule, in GraphQL's names, and what to call it in a message.
+RULE_FLAGS = {
+    "allowsDeletions": "deletions allowed", "allowsForcePushes": "force pushes allowed",
+    "blocksCreations": "branch creation blocked", "dismissesStaleReviews": "stale reviews dismissed",
+    "isAdminEnforced": "admins included", "lockAllowsFetchAndMerge": "fork syncing", "lockBranch": "branch locked",
+    "requireLastPushApproval": "last push needs approval", "requiredApprovingReviewCount": "required approvals",
+    "requiredDeploymentEnvironments": "deployment environments", "requiresApprovingReviews": "pull request required",
+    "requiresCodeOwnerReviews": "code owner reviews", "requiresCommitSignatures": "signed commits",
+    "requiresConversationResolution": "conversation resolution", "requiresDeployments": "required deployments",
+    "requiresLinearHistory": "linear history", "requiresStatusChecks": "status checks required",
+    "requiresStrictStatusChecks": "branch up to date before merge", "restrictsPushes": "push restrictions",
+    "restrictsReviewDismissals": "review dismissal restrictions"}
+RULE_COUNTS = {
+    "pushAllowances": "push allowances", "reviewDismissalAllowances": "review dismissal allowances",
+    "bypassPullRequestAllowances": "pull request exceptions", "bypassForcePushAllowances": "force-push exceptions"}
+GATE_CHECK = f"required check '{GATE_CONTEXT}'"
+
+
+def read_rule(r, branch):
+    """The classic protection rule that applies to `branch`, from GraphQL: REST's GET leaves out required
+    deployments and force-push exceptions. Always a fresh read."""
+    counts = " ".join(f"{k}(first: 1) {{ totalCount }}" for k in RULE_COUNTS)
+    d = graphql("query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) {"
+                " ref(qualifiedName: $ref) { branchProtectionRule { id pattern " + " ".join(RULE_FLAGS) +
+                " requiredStatusChecks { context app { id } } " + counts + " } } } }",
+                fresh=True, owner=r["owner"], name=r["name"], ref=f"refs/heads/{branch}")
+    rule = (((d or {}).get("repository") or {}).get("ref") or {}).get("branchProtectionRule")
+    if not rule:
+        raise FxError("GitHub did not show the rule")
+    return rule
+
+
+def rule_checks(rule):
+    return {(c["context"], (c.get("app") or {}).get("id")) for c in rule.get("requiredStatusChecks") or []}
+
+
+def missing_protection(rule, a):
+    """What the factory needs and `rule` lacks: [(label, GraphQL fields to set)]. The gate check on a branch
+    that already requires checks has no fields: REST appends it, so the other checks are never resent."""
+    need = [(label, {k: v}) for k, v, label in (
+        ("requiresConversationResolution", True, "conversation resolution required"),
+        ("isAdminEnforced", True, "admins included"),
+        ("allowsForcePushes", False, "force pushes blocked"),
+        ("allowsDeletions", False, "deletions blocked")) if rule[k] is not v]
+    if a.require_pr and not rule["requiresApprovingReviews"]:
+        need.append(("pull request required", {"requiresApprovingReviews": True, "requiredApprovingReviewCount": 0}))
+    if not a.no_gate_check:
+        if not rule["requiresStatusChecks"]:
+            need.append((GATE_CHECK, {"requiresStatusChecks": True, "requiresStrictStatusChecks": False,
+                                      "requiredStatusChecks": [{"context": GATE_CONTEXT, "appId": "any"}]}))
+        elif GATE_CONTEXT not in {c for c, _ in rule_checks(rule)}:
+            need.append((GATE_CHECK, {}))
+    return need
+
+
+def protection_losses(before, after, changed):
+    """Settings that are no longer what they were, though setup did not ask to change them."""
+    was = lambda v: ("off", "on")[v] if isinstance(v, bool) else v
+    lost = [f"{label} (was {was(before[k])})" for k, label in RULE_FLAGS.items()
+            if k not in changed and before[k] != after[k]]
+    lost += [f"{label} (was {before[k]['totalCount']})" for k, label in RULE_COUNTS.items()
+             if before[k]["totalCount"] != after[k]["totalCount"]]
+    if before["requiresStatusChecks"]:
+        lost += [f"required check '{c}'" for c, _ in sorted(rule_checks(before) - rule_checks(after), key=str)]
+    return lost
+
+
+def add_protection(r, rule, need):
+    """Try to write `need` to an existing rule, naming no other setting. Returns {label: error}. An error
+    does not prove that nothing was written (a timeout, a 502): the caller reads the rule again."""
+    fields = {k: v for _, f in need for k, v in f.items()}
+    if fields:
+        # GraphQL input objects are JSON with bare keys
+        given = ", ".join(f"{k}: " + re.sub(r'"(\w+)": ', r"\1: ", json.dumps(v)) for k, v in fields.items())
+        try:
+            graphql("mutation($id: ID!) { updateBranchProtectionRule(input: {branchProtectionRuleId: $id, "
+                    + given + "}) { clientMutationId } }", id=rule["id"])
+        except FxError as e:
+            return {label: str(e)[:160] for label, _ in need}  # the check is not tried after an error
+    if any(not f for _, f in need):
+        res, p = gh_json(f"repos/{r['full']}/branches/{rule['pattern']}/protection/required_status_checks/contexts",
+                         "-X", "POST", payload={"contexts": [GATE_CONTEXT]}, check=False)
+        if res is None:
+            return {GATE_CHECK: gh_message(p)}
+    return {}
+
+
+def gh_message(p):
+    text = (p.stderr or p.stdout or "").strip()
+    return text.splitlines()[-1][:160] if text else "unknown error"
+
+
+def apply_protection(r, branch, a):
+    """Protect `branch` without dropping a rule it already has. Prints one `protection:` line; 0 or 2."""
+    print("labels: ok")
+    url = f"repos/{r['full']}/branches/{branch}/protection"
+    current, p = gh_json(url, check=False, fresh=True)
+    if current is None:
+        try:
+            message = json.loads(p.stdout).get("message")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            message = None
+        if message == "Branch not protected":  # the only answer that proves there is nothing to lose
+            return put_protection(url, branch, a)
+        if "Upgrade to GitHub" in (message or ""):
+            return protection_refused(branch, p)
+        return protection_unread(branch, gh_message(p))
+    try:
+        rule = read_rule(r, branch)
+    except FxError as e:
+        return protection_unread(branch, str(e)[:160])
+    need = missing_protection(rule, a)
+    if not need:
+        print(f"protection: {branch} -> already has what the factory needs; nothing changed")
+        force_push_note(rule, branch)
+        return 0
+    if rule["pattern"] != branch:  # editing it would change every branch it covers
+        print(f"protection: NOT APPLIED on {branch} — its rule '{rule['pattern']}' also covers other branches; "
+              f"add a rule for {branch} alone on GitHub, then run setup again. Missing: "
+              + ", ".join(label for label, _ in need))
+        return 2
+    errors = add_protection(r, rule, need)
+    why = "; ".join(dict.fromkeys(errors.values()))
+    try:
+        after = read_rule(r, branch)
+    except FxError as e:
+        print(f"protection: {branch} -> tried to add: {', '.join(label for label, _ in need)}"
+              + (f" ({why})" if why else "")
+              + f"; the result could not be checked ({str(e)[:160]}) — run setup again")
+        return 2
+    # report what the rule says now, not what the write answered
+    absent = [label for label, _ in missing_protection(after, a)]
+    added = [label for label, _ in need if label not in absent]
+    lost = protection_losses(rule, after, {k for _, f in need for k in f})
+    why = why or "GitHub accepted it, but it did not take effect"
+    if not added and not lost:
+        print(f"protection: NOT APPLIED on {branch} ({why})")
+        return 2
+    parts = ([f"added: {', '.join(added)}"] if added else []) \
+        + ([f"NOT added: {', '.join(absent)} ({why})"] if absent else []) \
+        + [f"CHANGED BY GITHUB, set them back by hand: {', '.join(lost)}" if lost else "existing rules kept"]
+    print(f"protection: {branch} -> " + "; ".join(parts))
+    force_push_note(after, branch)
+    return 2 if absent or lost else 0
+
+
+def force_push_note(rule, branch):
+    n = rule["bypassForcePushAllowances"]["totalCount"]
+    if n:
+        print(f"note: {n} force-push exception(s) on {branch} were kept")
+
+
+def protection_unread(branch, why):
+    print(f"protection: NOT APPLIED on {branch} — its current protection could not be read ({why}), "
+          "so nothing was overwritten")
+    return 2
+
+
+def protection_refused(branch, p):
+    print(f"protection: NOT APPLIED on {branch} ({gh_message(p)})")
+    print("note: GitHub Free only protects public repos; the plugin's merge guard still blocks Claude.")
+    return 2
+
+
+def put_protection(url, branch, a):
+    """First protection of a branch that has none. GitHub's PUT replaces the whole rule: never use it on
+    a branch that is already protected."""
+    res, p = gh_json(url, "-X", "PUT", payload={
+        "required_status_checks": None if a.no_gate_check else {"strict": False, "contexts": [GATE_CONTEXT]},
+        "enforce_admins": True,
+        "required_pull_request_reviews": {"required_approving_review_count": 0} if a.require_pr else None,
+        "restrictions": None,
+        "required_conversation_resolution": True,
+        "allow_force_pushes": False,
+        "allow_deletions": False,
+    }, check=False)
+    if res is None:
+        return protection_refused(branch, p)
+    extra = "" if a.no_gate_check else f", {GATE_CHECK}"
+    print(f"protection: {branch} -> conversation resolution required, admins included{extra}")
+    return 0
+
+
 def cmd_setup(a):
     r = repo()
     fresh = not os.path.exists(factory_path("config.json"))
@@ -397,26 +580,9 @@ def cmd_setup(a):
         print("marker: .factory/config.json written — commit it (the guards act only in repos that have it)")
     for name, (color, desc) in LABELS.items():
         ensure_label(name, color, desc)
-    branch = a.branch or r["default"]
-    payload = {
-        "required_status_checks": None if a.no_gate_check else {"strict": False, "contexts": [GATE_CONTEXT]},
-        "enforce_admins": True,
-        "required_pull_request_reviews": {"required_approving_review_count": 0} if a.require_pr else None,
-        "restrictions": None,
-        "required_conversation_resolution": True,
-        "allow_force_pushes": False,
-        "allow_deletions": False,
-    }
-    res, p = gh_json(f"repos/{r['full']}/branches/{branch}/protection", "-X", "PUT", payload=payload, check=False)
+    code = apply_protection(r, a.branch or r["default"], a)
     gh_json(f"repos/{r['full']}", "-X", "PATCH", payload={"delete_branch_on_merge": True}, check=False)
-    if res is None:
-        msg = (p.stderr or p.stdout).strip().splitlines()[-1] if (p.stderr or p.stdout).strip() else "unknown error"
-        print(f"labels: ok\nprotection: NOT APPLIED on {branch} ({msg[:160]})")
-        print("note: GitHub Free only protects public repos; the plugin's merge guard still blocks Claude.")
-        return 2
-    extra = "" if a.no_gate_check else f", required check '{GATE_CONTEXT}'"
-    print(f"labels: ok\nprotection: {branch} -> conversation resolution required, admins included{extra}")
-    return 0
+    return code
 
 
 # -------------------------------------------------------------------- spec

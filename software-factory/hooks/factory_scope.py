@@ -22,6 +22,7 @@ MARKERS = ("config.json", "routing.json", "risk.json", "qa-map.json", "cost.json
 GIT_TIMEOUT = 2   # seconds per git call
 TOTAL_TIMEOUT = 6  # seconds for one scope() call; the hook itself is stopped at 10
 MAX_MISSING = 50  # missing folders in one command; more is not worth the time
+MAX_PATH = 4096  # characters; the system refuses longer paths
 
 QUOTED = r"\"(?:\\.|[^\"\\])*\"|'[^']*'"
 BARE = r"(?:\\.|[^\s;&|()\"'<>\\])"
@@ -36,6 +37,7 @@ CD = re.compile(rf"(?:^|[\n;&|(){{`]|\s-\w*c\s+[\"']|\beval\s+[\"']?|"
                 rf"\b(?:if|elif|while|until|then|do|else|command|builtin|time)\s|!\s|(?<!\S)\w+=\S*\s)"
                 rf"[ \t]*(?:{REDIR}[ \t]+)*\\?(cd|chdir|pushd)\b(?![\w./=-])"
                 rf"((?:[ \t]+(?:(?:--|-[LPe@]+)(?=\s)|{REDIR}))*)(?:[ \t]+({WORD}))?")
+PHYSICAL = re.compile(r"\bset\s+-(?:\w*P|o\s+physical\b)")  # `cd` follows links from here on
 RUN_IN = re.compile(rf"\b(?:env(?:\s+(?:-(?!C|-chdir)\S+|\w+=\S*))*\s+(?:-C\s*|--chdir[=\s]\s*)|"
                     rf"sudo(?:\s+-(?!D|-chdir)\S+)*\s+(?:-D\s*|--chdir[=\s]\s*)|\s--cd[=\s]\s*)({WORD})")  # --cd: relay.mjs
 GIT = re.compile(r"\bgit(?=\s)")
@@ -53,6 +55,7 @@ MERGE = re.compile(r"\smerge\b")
 SHELL_VALUE = re.compile(r"\s[\"']?[$`]")
 REPO_ENV = re.compile(rf"\bGH_REPO=({WORD})")
 TOKEN = re.compile(r"[^\s\"'=]+")
+MERGES = re.compile(r"(?<=/)merges/?(?:\?.*)?$")
 SENDS = re.compile(r"\b(?:gh|curl|wget)\b|https?:|graphql", re.I)  # else a name like mergeBranch is only text
 BY_ID = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch|"
                    r"resolveReviewThread|minimizeComment|deletePullRequestReview")
@@ -65,8 +68,8 @@ class ScopeError(Exception):
 class Git:
     """Local git reads under one deadline."""
 
-    def __init__(self):
-        self.end = time.monotonic() + TOTAL_TIMEOUT
+    def __init__(self, total=TOTAL_TIMEOUT):
+        self.end = time.monotonic() + total
         self.env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
         self.env["LC_ALL"] = "C"
 
@@ -142,6 +145,13 @@ def plain(word):
     return None if text == "-" or re.search(r"[$`*?]|^~", text) else text
 
 
+def resolve(base, path, physical):
+    """The folder `path` names, seen from `base`. After a link, `..` is the real parent when `physical` (git, `cd -P`),
+    else the written one (a plain `cd`)."""
+    full = os.path.join(base, path)
+    return os.path.realpath(full) if physical and len(full) <= MAX_PATH else os.path.normpath(full)
+
+
 class Targets:
     """What a command names: folders, pushes, and whether anything can't be checked."""
 
@@ -158,15 +168,16 @@ class Targets:
             raise ScopeError(f"can't read the path at {text}")
         return text
 
-    def add(self, base, word):
+    def add(self, base, word, physical=True):
         """Record the folder `word` names, seen from `base` and from cwd; returns it as the next base."""
         path = plain(word)
         if path is None:
             self.unknown = True
             return base
         found, missing = [], []
-        for start in (base, self.cwd):
-            parts = os.path.normpath(os.path.join(start, path)).split(os.sep)
+        # The written path stays in the list too: it was always checked, and checking more is never less safe.
+        for start, real in ((base, physical), (self.cwd, physical), (base, False), (self.cwd, False)):
+            parts = resolve(start, path, real).split(os.sep)
             if ".git" in parts:  # a git dir stands for its checkout
                 parts = parts[:parts.index(".git")]
             folder = os.sep.join(parts) or os.sep
@@ -188,10 +199,12 @@ class Targets:
 def read_targets(cwd, command):
     t = Targets(cwd, command)
     t.unknown = " -execdir " in command
+    linked = PHYSICAL.search(command)
     starts, current = [0], [cwd]  # current[i] is the folder from position starts[i] on
     for m in CD.finditer(command):
         word = t.word(m, 3) if m.group(3) else "-" if m.group(1) == "pushd" else "~"
-        current.append(t.add(current[-1], word))
+        flags = re.sub(r"[<>].*", "", m.group(2))
+        current.append(t.add(current[-1], word, "P" in flags or bool(linked and linked.start() < m.start())))
         starts.append(m.end())
 
     def base(pos):
@@ -260,6 +273,8 @@ def names_other_repo(git, t):
             return True
         for token in TOKEN.findall(t.command):
             path, pulls, _ = token.partition("pulls/")
+            if not pulls and "repos/" in token and MERGES.search(token):  # the REST merges endpoint
+                path, pulls = MERGES.sub("", token), True
             if pulls:
                 repo = re.search(r"(?:^|/)repos/([^/]+/[^/]+)/$", path)
                 if not repo:

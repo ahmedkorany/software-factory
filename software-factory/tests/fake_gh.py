@@ -25,6 +25,60 @@ def out(obj):
     print(json.dumps(obj))
 
 
+# Branch protection. st["rule"] is the one stored rule, in GraphQL's field names; allowances are counts.
+NO_RULE = dict(
+    id="BPR_1", pattern="main", allowsDeletions=False, allowsForcePushes=False, blocksCreations=False,
+    dismissesStaleReviews=False, isAdminEnforced=False, lockAllowsFetchAndMerge=False, lockBranch=False,
+    requireLastPushApproval=False, requiredApprovingReviewCount=None, requiredDeploymentEnvironments=[],
+    requiresApprovingReviews=False, requiresCodeOwnerReviews=False, requiresCommitSignatures=False,
+    requiresConversationResolution=False, requiresDeployments=False, requiresLinearHistory=False,
+    requiresStatusChecks=False, requiresStrictStatusChecks=False, restrictsPushes=False,
+    restrictsReviewDismissals=False, requiredStatusChecks=[], pushAllowances=0, reviewDismissalAllowances=0,
+    bypassPullRequestAllowances=0, bypassForcePushAllowances=0)
+
+
+def rule_from_put(b):
+    """REST's PUT replaces the whole rule: whatever the body does not say is gone."""
+    checks, reviews, push = b["required_status_checks"], b["required_pull_request_reviews"], b["restrictions"]
+    return dict(
+        NO_RULE, isAdminEnforced=bool(b["enforce_admins"]), requiresStatusChecks=checks is not None,
+        requiresStrictStatusChecks=bool((checks or {}).get("strict")),
+        requiredStatusChecks=[{"context": c, "app": None} for c in (checks or {}).get("contexts", [])],
+        requiresApprovingReviews=reviews is not None,
+        requiredApprovingReviewCount=(reviews or {}).get("required_approving_review_count"),
+        restrictsPushes=push is not None, pushAllowances=sum(len(v) for v in (push or {}).values()),
+        requiresConversationResolution=bool(b.get("required_conversation_resolution")),
+        allowsForcePushes=bool(b.get("allow_force_pushes")), allowsDeletions=bool(b.get("allow_deletions")))
+
+
+def rest_protection(r):
+    """The GET shape: flags wrapped in {"enabled": …}. Like GitHub, it says nothing about required
+    deployments or force-push exceptions."""
+    d = {"url": "x", "required_signatures": {"url": "x", "enabled": r["requiresCommitSignatures"]},
+         "enforce_admins": {"url": "x", "enabled": r["isAdminEnforced"]}}
+    for k, f in (("required_linear_history", "requiresLinearHistory"), ("allow_force_pushes", "allowsForcePushes"),
+                 ("allow_deletions", "allowsDeletions"), ("block_creations", "blocksCreations"),
+                 ("required_conversation_resolution", "requiresConversationResolution"),
+                 ("lock_branch", "lockBranch"), ("allow_fork_syncing", "lockAllowsFetchAndMerge")):
+        d[k] = {"enabled": r[f]}
+    if r["requiresStatusChecks"]:
+        cs = r["requiredStatusChecks"]
+        d["required_status_checks"] = {"url": "x", "strict": r["requiresStrictStatusChecks"],
+                                       "contexts": [c["context"] for c in cs],
+                                       "checks": [{"context": c["context"], "app_id": 15368 if c["app"] else None}
+                                                  for c in cs]}
+    if r["requiresApprovingReviews"]:
+        d["required_pull_request_reviews"] = {
+            "url": "x", "required_approving_review_count": r["requiredApprovingReviewCount"],
+            "dismiss_stale_reviews": r["dismissesStaleReviews"],
+            "require_code_owner_reviews": r["requiresCodeOwnerReviews"],
+            "require_last_push_approval": r["requireLastPushApproval"]}
+    if r["restrictsPushes"]:
+        d["restrictions"] = {"url": "x", "users": [{"login": f"u{i}"} for i in range(r["pushAllowances"])],
+                             "teams": [], "apps": []}
+    return d
+
+
 def http_error(status, message):
     """gh's HTTP 4xx/5xx: JSON error body on stdout, `gh: <message> (HTTP n)` on stderr, exit 1."""
     print(json.dumps({"message": message, "documentation_url": "https://docs.github.com/rest",
@@ -224,6 +278,31 @@ elif args[0] == "api" and args[1] == "graphql":
         st["gql_failed"] = st.get("gql_failed", 0) + 1
         http_error(403, "API rate limit exceeded")
     q = next(a for a in args if a.startswith("query="))
+    if "updateBranchProtectionRule(" in q:
+        if st.get("rule_update_error"):
+            out({"data": {"updateBranchProtectionRule": None}, "errors": [{"type": "FORBIDDEN",
+                 "message": st["rule_update_error"]}]})
+            save(); sys.exit(1)
+        given = re.search(r"input:\s*\{branchProtectionRuleId:\s*\$id,\s*(.*)\}\)\s*\{", q, re.S).group(1)
+        new = json.loads("{" + re.sub(r"(\w+):", r'"\1":', given) + "}")
+        assert set(new) <= set(NO_RULE) and "id=BPR_1" in args, given
+        if "requiredStatusChecks" in new:  # the list replaces the old one; appId "any" ties a check to no app
+            new["requiredStatusChecks"] = [{"context": c["context"], "app": None if c.get("appId") == "any"
+                                            else {"id": c.get("appId", "auto")}} for c in new["requiredStatusChecks"]]
+        st["rule"].update(new)
+        st["rule"].update(st.get("rule_update_drops", {}))  # a write that also changes something else
+        if st.get("rule_update_lands_then_fails"):  # applied, but the answer never arrives
+            http_error(502, "Bad Gateway")
+        out({"data": {"updateBranchProtectionRule": {"clientMutationId": None}}})
+        save(); sys.exit(0)
+    if "branchProtectionRule" in q:
+        st["rule_reads"] = st.get("rule_reads", 0) + 1
+        if st.get("rule_read_fail_at") == st["rule_reads"]:
+            http_error(502, "Bad Gateway")
+        r = None if st.get("rule_hidden") else st.get("rule")
+        r = r and {k: {"totalCount": v} if k.endswith("Allowances") else v for k, v in r.items()}
+        out({"data": {"repository": {"ref": {"branchProtectionRule": r}}}})
+        save(); sys.exit(0)
     if "node(id:" in q and "... on PullRequestReview" not in q:
         if st.get("node_error"):
             http_error(403, "API rate limit exceeded")
@@ -431,8 +510,26 @@ elif args[0] == "api":
     elif "/branches/" in path and path.endswith("/protection"):
         if st.get("free_private"):
             http_error(403, "Upgrade to GitHub Pro or make this repository public to enable this feature.")
+        elif method == "GET":
+            if st.get("protection_get_error"):
+                http_error(*st["protection_get_error"])
+            elif not st.get("rule"):
+                http_error(404, "Branch not protected")
+            else:
+                out(rest_protection(st["rule"]))
+        elif st.get("protection_put_error"):
+            http_error(*st["protection_put_error"])
         else:
-            st["protection"] = body; out(body)
+            st["protection"] = body; st["rule"] = rule_from_put(body); out(rest_protection(st["rule"]))
+    elif path.endswith("/protection/required_status_checks/contexts") and method == "POST":
+        if st.get("contexts_error"):
+            http_error(*st["contexts_error"])
+        elif not (st.get("rule") or {}).get("requiresStatusChecks"):
+            http_error(404, "Required status checks not enabled")
+        else:  # appends: the other checks and their apps stay
+            have = [c["context"] for c in st["rule"]["requiredStatusChecks"]]
+            st["rule"]["requiredStatusChecks"] += [{"context": c, "app": None} for c in body["contexts"] if c not in have]
+            out([c["context"] for c in st["rule"]["requiredStatusChecks"]])
     elif path == "repos/acme/app" and method == "PATCH":
         out({})
     elif re.search(r"pulls/\d+/commits", path):

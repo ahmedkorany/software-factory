@@ -217,6 +217,23 @@ exec {real} "${{args[@]}}"
                                f"node x/relay.mjs --cd {f} --brief b", f"node x/relay.mjs --cd={f}"])
         self.check("unknown", ["find .. -name fac -execdir git push origin main \\;"])
 
+    def test_a_link_then_dot_dot(self):
+        """`..` after a link is the real parent for git and `cd -P`, the written one for a plain `cd`."""
+        (self.fac / "sub").mkdir()
+        out = self.tmp / "out"
+        out.mkdir()
+        (out / "link").symlink_to(self.fac / "sub")
+        self.check("guarded", ["cd -P link/.. && x", "cd -LP link/.. && x", "cd -P -- link/.. && x", "git -C link/.. push",
+                               "git --git-dir=link/../.git push", "cd link && cd -P .. && x", "set -P; cd link/.. && x",
+                               "set -o physical && cd link/.. && x", "env -C link/.. x", "cd link && x"], cwd=out)
+        self.check("outside", ["cd link/.. && x", "cd -L link/.. && x"], cwd=out)
+
+    def test_a_long_path_with_cd_p_is_quick(self):
+        for text in ("cd -P " + "a/" * 60000, ";cd -P ." * 15000):
+            t = time.time()
+            self.s(text)
+            self.assertLess(time.time() - t, 7)
+
     def test_a_redirection_around_cd(self):
         f = self.fac
         self.check("guarded", [f"cd >/dev/null {f} && x", f"cd &>/dev/null {f} && x", f"cd < /dev/null {f} && x",

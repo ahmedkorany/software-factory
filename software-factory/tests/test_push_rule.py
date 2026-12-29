@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Which pushes land on the default branch. Run: python3 software-factory/tests/test_push_rule.py"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_factory_scope import HOOKS, ScopeRepos, git  # noqa: E402
+
+import push_rule  # noqa: E402
+from factory_scope import Git  # noqa: E402
+
+
+class PushReadTest(unittest.TestCase):
+    def cmds(self, text):
+        return [words for kind, words in push_rule.read(text) if kind == "cmd"]
+
+    def check(self, text, *want):
+        with self.subTest(text=text):
+            self.assertEqual(self.cmds(text), [w.split("|") for w in want])
+
+    def test_separators(self):
+        self.check("a b; c && d || e | f & g\nh", "a|b", "c", "d", "e", "f", "g", "h")
+        self.check("if a; then b; fi", "if|a", "then|b", "fi")
+        self.check("case x in main) a;; *) b;; esac", "case|x|in|main", "a", "*", "b", "esac")
+
+    def test_redirections_are_not_words(self):
+        self.check("git push origin main>log 2>&1 </dev/null", "git|push|origin|main")
+        self.check("a &>x b >>y c >|z d 2>/dev/null", "a|b|c|d")
+        self.check("a >&2 b", "a|b")
+
+    def test_quotes_stay_in_one_word(self):
+        self.check("""a "b c; d" 'e "f' g\\ h i"j k"l""", """a|"b c; d"|'e "f'|g\\ h|i"j k"l""")
+
+    def test_brackets(self):
+        self.assertEqual(push_rule.read("(a b) c"), [("enter", None), ("cmd", ["a", "b"]), ("leave", None), ("cmd", ["c"])])
+        self.check("(cd x && git push origin main)", "cd|x", "git|push|origin|main")
+        self.check("f() { a; }", "f", "{|a", "}")
+
+    def test_commands_inside_words(self):
+        self.check('a "x $(b "c d") y"', 'b|"c d"', 'a|"x $(b "c d") y"')
+        self.check("a `b c` d", "b|c", "a|`b c`|d")
+        self.check("a <(b) d", "b", "a|d")
+        self.check('a "${x:-$(b)}" ${y:-c d}', "b", 'a|"${x:-$(b)}"|${y:-c d}')
+
+    def test_comments_and_arithmetic(self):
+        self.check("a # b; c\nd", "a", "d")
+        self.check("a#b", "a#b")
+        self.check("a $((1<<2))\nb", "a|$((1<<2))", "b")
+        self.check("((i<<2))\nb", "b")
+
+    def test_heredocs(self):
+        self.check("cat <<'E' > f\ngit push\nE\nb", "cat", "b")
+        self.check("cat <<-E\n\tgit push\n\tE\nb", "cat", "b")
+        self.check("git commit -m \"$(cat <<'EOF'\nit's text\ngit push\nEOF\n)\"; b", "cat",
+                   "git|commit|-m|\"$(cat <<'EOF'\nit's text\ngit push\nEOF\n)\"", "b")
+        self.check("bash <<E\ngit push\nE\nb", "bash", "git|push", "b")
+        self.check("cat <<E | sh\ngit push\nE", "cat", "sh", "git|push")
+        self.check("cat <<E\ntext $(a b) more\nE", "cat", "a|b")
+        self.check("cat <<'E'\ntext $(a b) more\nE", "cat")
+        self.check("cat <<E\na\nb", "cat", "a", "b")  # no end mark: nothing is hidden
+        self.check("bash <<< 'a b'", "a|b", "bash")
+
+    def test_scripts_in_quotes(self):
+        self.check('bash -c "a b"', "a|b", 'bash|-c|"a b"')
+        self.check("zsh -lc 'a b'", "a|b", "zsh|-lc|'a b'")
+        self.check("/bin/sh -e -c 'a; b' x", "a", "b", "/bin/sh|-e|-c|'a; b'|x")
+        self.check("bash -o pipefail -c 'a b'", "a|b", "bash|-o|pipefail|-c|'a b'")
+        self.check("""bash -c "bash -c \\"a b\\"" """, "a|b", 'bash|-c|"a b"', """bash|-c|"bash -c \\"a b\\"\"""")
+        self.check("docker exec web sh -c 'a b'", "a|b", "docker|exec|web|sh|-c|'a b'")
+        self.check("eval 'a b' c", "a|b|c", "eval|'a b'|c")
+        self.check("trap 'a b' EXIT", "a|b", "trap|'a b'|EXIT")
+        self.check("bash x.sh -c 'a b'", "bash|x.sh|-c|'a b'")
+
+    def test_script_options_and_quoting(self):
+        for opts in ("-euo pipefail -c", "-eo pipefail -c", "-euxo pipefail -c", "-eu -o pipefail -c", "--norc -c"):
+            self.assertEqual(self.cmds(f"bash {opts} 'a b'")[0], ["a", "b"], opts)
+        self.assertEqual(self.cmds("bash -c $'set -e\\na b'")[:2], [["set", "-e"], ["a", "b"]])
+        self.assertEqual(self.cmds("bash <<E\n\\`a b\\`\nE")[1], ["a", "b"])
+
+    def test_only_the_shell_s_own_heredoc_is_a_script(self):
+        self.check("which bash && cat > n <<'E'\na b\nE", "which|bash", "cat")
+        self.check("cat > r.sh <<'E' && bash -n r.sh\na b\nE", "cat", "bash|-n|r.sh")
+        self.check("cat <<'E' | tr x y | bash\na b\nE", "cat", "tr|x|y", "bash", "a|b")
+
+    def test_a_heredoc_read_by_a_shell_in_a_group(self):
+        for text in ("(bash) <<'E'\na b\nE", "{ bash; } <<'E'\na b\nE", "cat <<'E' | (cd . && bash)\na b\nE",
+                     "cat <<'E' | { bash; }\na b\nE", "bash -c \"$(cat <<'E'\na b\nE\n)\"", "eval \"$(cat <<E\na b\nE\n)\""):
+            with self.subTest(text=text):
+                self.assertIn(["a", "b"], self.cmds(text))
+        self.assertNotIn(["a", "b"], self.cmds("(bash x); cat <<'E'\na b\nE"))
+
+    def test_a_line_that_continues(self):
+        self.check("a \\\nb", "a|b")
+        self.assertEqual([push_rule.value(w) for w in self.cmds("git pu\\\nsh")[0]], ["git", "push"])
+        self.check("# x \\\na b", "a|b")
+
+    def test_commands_given_to_git(self):
+        self.assertIn(["a", "b"], self.cmds("git rebase -x 'a b' HEAD~1"))
+        self.assertIn(["a", "b"], self.cmds("git rebase --exec='a b' HEAD~1"))
+        self.assertIn(["a", "b"], self.cmds("git submodule foreach --recursive 'a b'"))
+        self.assertIn(["a", "b"], self.cmds("git submodule foreach a b"))
+
+    def test_an_open_quote_hides_nothing(self):
+        self.assertIn(["git", "push"], self.cmds("a 'b\ngit push"))
+
+    def test_too_deep_is_an_error(self):
+        for text in ("$(" * 5000, "(" * 5000, '"$(' * 5000):
+            with self.assertRaises(push_rule.Unreadable):
+                push_rule.read(text)
+
+    def test_value(self):
+        for raw, want in (("a", "a"), ('"a b"', "a b"), ("a'b'\"c\"", "abc"), ("a\\ b", "a b"), ('"a\\"b"', 'a"b'),
+                          ("$x", None), ('"$x"', None), ("'$x'", "$x"), ("`x`", None), ("\\$x", "$x"), ("-", "-"),
+                          ("~/a", os.path.expanduser("~/a")), ("$HOME/a", os.path.expanduser("~/a")), ("''", "")):
+            self.assertEqual(push_rule.value(raw), want, raw)
+
+
+class PushRepos(ScopeRepos):
+    """`fac` is on main with a `feat` branch and an origin; `out` is an ordinary folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit(self.fac)
+        self.commit(self.plain)
+        self.origin = self.tmp / "origin.git"
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        git(self.fac, "remote", "add", "origin", str(self.origin))
+        git(self.fac, "push", "-q", "origin", "main")
+        git(self.fac, "remote", "set-head", "origin", "main")
+        git(self.fac, "branch", "feat")
+        self.out = self.tmp / "out"
+        self.out.mkdir()
+
+    def on(self, branch):
+        git(self.fac, "switch", "-q", branch)
+
+
+class PushLookTest(PushRepos):
+    def look(self, cmd, cwd=None, **kw):
+        try:
+            push_rule.examine(cmd, str(cwd or self.fac), **kw)  # look() would turn a bug into "unsure"
+        except push_rule.Unreadable:
+            pass
+        return push_rule.look(cmd, str(cwd or self.fac), **kw)
+
+    def check(self, want, *cmds, **kw):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.look(cmd, **kw), want)
+
+    BARE = ("git push", "git push origin", "git push -u origin HEAD", "git push origin @", "git push --force-with-lease",
+            "git push -f origin", "git push origin +HEAD", "git push -o ci.skip origin", "git push --follow-tags",
+            "git -c a=b push", "git --no-pager push", "git push origin $(git branch --show-current)",
+            'git push -u origin "$(git rev-parse --abbrev-ref HEAD)"', "x && git push 2>&1 | tail -3", "GIT_TRACE=1 git push",
+            "timeout 60 git push", "/usr/bin/git push", "git push&", "git push>log")
+
+    def test_a_push_of_the_current_branch(self):
+        self.check("here", *self.BARE)
+        self.on("feat")
+        self.check(None, *self.BARE)
+
+    def test_a_named_default_branch(self):
+        self.on("feat")
+        self.check("named", "git push origin main", "git -C . push origin main", "git -c a=b push origin main",
+                   'bash -c "git push origin main"', "(cd x && git push origin main)", "$(git push origin main)",
+                   "git push origin feat && git push origin main", "git push origin feat main", "git push origin HEAD:main",
+                   "git push origin +main", "git push origin :main", "git push -d origin main", "git push origin 'main'",
+                   "git push origin feat:refs/heads/main", "git push origin heads/main", "git push origin main>log",
+                   "git push origin $B:main", "git push $REMOTE main", "git $OPTS push origin main", "git push --repo origin x main",
+                   "git -C $D push origin main", "bash <<E\ngit push origin main\nE", "eval git push origin main",
+                   "git push origin master", "git --git-dir=.git --work-tree . push origin main")
+
+    def test_the_repo_s_own_default_branch(self):
+        d = self.repo("dev")
+        self.commit(d)
+        git(d, "branch", "-m", "develop")
+        git(d, "update-ref", "refs/remotes/origin/develop", "HEAD")
+        git(d, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+        self.check("named", f"git -C {d} push origin develop", f"cd {d} && git push origin develop")
+        self.check("here", f"git -C {d} push", f"cd {d} && git push")
+        self.check(None, "git push origin develop")
+        self.check("named", "git push origin trunk", extra=("trunk",))
+
+    def test_every_branch_at_once(self):
+        self.on("feat")
+        self.check("named", "git push --all", "git push origin --all", "git push --mirror", "git push --mirr", "git push --al",
+                   "git push --branches origin", "git push origin :", "git push origin +:",
+                   "git push origin 'refs/heads/*:refs/heads/*'", "git push origin 'm*'")
+        self.check(None, "git push origin 'task/*:task/*'", "git push --atomic origin feat")
+
+    def test_pushes_that_send_no_branch(self):
+        self.check(None, "git push --tags", "git push origin --tags", "git push origin v1.0", "git push origin tag v1.0",
+                   "git push origin refs/tags/main", "git push origin 'refs/tags/*'")
+        git(self.fac, "switch", "-q", "--detach")
+        self.check(None, "git push")
+
+    def test_text_is_not_a_command(self):
+        self.check(None, "git stash push", "git stash push -m main", 'git commit -m "git push origin main"',
+                   "git commit -m 'explain git push --all'", "git commit -m \"$(cat <<'EOF'\nfix\n\ngit push\nEOF\n)\"",
+                   "gh pr create --body 'run git push --mirror'", "# git push", "echo 'git push'", "grep -rn 'git push' .",
+                   "cat > f.sh <<'E'\ngit push origin main\nE", "git log --grep push", "git config push.default simple",
+                   "npm run push", "git commit -m 'POST repos/o/r/merges'", "gh pr create --body 'see repos/o/r/merges'")
+
+    def test_a_switch_in_the_same_command(self):
+        self.check(None, "git switch -c fix && git commit -m x && git push -u origin HEAD", "git switch feat && git push",
+                   "git checkout -b fix && git push", "git checkout feat && git push", "git switch -c fix\ngit add .\ngit push",
+                   "git checkout -b fix origin/main && git push -u origin HEAD", "git checkout --orphan new && git push",
+                   "git switch -c a && git switch -c b && git switch a && git push", "git switch -C feat main && git push",
+                   "git branch -M work && git push", "git switch --detach && git push",
+                   "(git switch -c fix) && git push", "git -C . switch -c fix && git push")
+        self.on("feat")
+        self.check("here", "git switch main && git push", "git checkout main && git merge feat && git push",
+                   "git checkout -q main; git push origin HEAD", "git branch -M main && git push",
+                   "mkdir -p d; git switch main && cd .factory && git push", "git -C . switch main && git push")
+        self.check(None, "git checkout main -- a.txt && git push", "git checkout -- main && git push",
+                   "git checkout a.txt && git push", "git checkout main a.txt && git push", "git switch main && git switch feat && git push")
+
+    def test_a_switch_that_would_fail(self):
+        self.check("here", "git switch -c feat; git push", "git checkout -b feat; git push -u origin HEAD", "git switch gone; git push")
+        self.on("feat")
+        self.check(None, "git fetch && git switch new && git push")
+
+    def test_a_switch_that_may_not_run(self):
+        self.check("here", '[ -n "$(git status --porcelain)" ] && git switch -c wip; git push',
+                   "if ! git diff --quiet; then git switch -c wip; git commit -am x; fi\ngit push -u origin HEAD",
+                   "test -f a || git switch -c wip; git push", "git diff --quiet || git switch -c wip\ngit push",
+                   "case $x in a) git switch -c wip;; esac; git push", "for i in $x; do git switch -c wip; done; git push",
+                   "if a; then git switch -c wip; else git status; fi; git push",
+                   "git switch -c feat 2>&1 | tail -1 && git push", "git switch gone || true; git push",
+                   "case $x in a) git switch -c wip;; b) git push;; esac")
+        self.check(None, '[ -n "$x" ] && git switch -c wip && git push', "if a; then git switch -c wip; git push; fi",
+                   "git switch new || git switch -c new; git push", "git switch feat 2>/dev/null || git switch -c feat\ngit push",
+                   "git rev-parse --verify new && git switch new || git switch -c new; git push -u origin HEAD",
+                   "git switch gone || exit 1; git push", "git switch gone || { echo no; exit 1; }\ngit push",
+                   "if a; then git switch -c wip; else git switch -c wop; fi; git push",
+                   "if a; then echo no; exit 1; fi; git switch -c wip; git push", "git fetch && git switch new && git push",
+                   "git add . && git switch -c wip\ngit commit -m x\ngit push -u origin HEAD")
+        self.check("here", "exit 1; git push", "(exit 1); git push", "if a; then exit 1; fi; git push")
+        self.on("feat")
+        self.check("here", "[ -f a ] && git switch main; git push", "for i in 1 2; do git push; git switch main; done",
+                   "if a; then git switch main; fi && git push")
+        self.check("unsure", f"[ -d x ] && cd {self.plain}; git push")
+        self.check(None, "[ -d .factory ] && cd .factory; git push")
+
+    def test_leaving_early_keeps_the_branch_in_play(self):
+        self.check("here", "( [ -d nope ] && git switch -c fix || exit 1 ); git push",
+                   "if a; then exit 1; else git switch -c fix; fi; git push")
+        self.check(None, "git switch gone || { echo no; return 1; }; git push", "cd .factory || exit 1\ngit switch -c x\ngit push")
+        self.on("feat")
+        self.check("unsure", 'for b in main master; do git switch "$b" 2>/dev/null && break; done; git push')
+        self.check("here", "sync() { if [ -d sub ]; then git switch main; return 0; fi; git switch wip; }; sync; git push",
+                   "for i in 1 2; do if a; then git switch main; break; fi; git switch feat; done; git push",
+                   "f() { for i in 1; do git switch main; return; done; git switch feat; }; f; git push",
+                   "out=()\n{ git switch main; git push; } 2>&1 | cat")
+        self.check(None, "cleanup() { git switch main; }\ntrap cleanup EXIT\ngit push", "trap 'git switch main' EXIT; git push")
+        self.check("here", "git switch main; f() { git push; }\ntrap f EXIT")
+
+    def test_any_check_before_a_switch_may_fail(self):
+        self.check("here", *(c + " && git switch -c fix; git push" for c in (
+            "{ [ -d nope ]; }", "command -v zzz", "ls zz", "diff -q a b", "git config --get x.y", "(exit 1)", "npm test",
+            "git diff --quiet", "! true")), "t() { [ -d nope ]; }; t && git switch -c fix; git push",
+                   "[ -d nope ] && git branch fix; git switch fix; git push")
+        self.check("unsure", "cd nope && git switch -c fix; git push")
+        self.check(None, "npm test && git switch -c fix && git push", "mkdir -p d && git switch -c fix\ngit push",
+                   "cd .factory && git add . && git switch -c fix\ngit push")
+
+    def test_a_switch_in_one_of_several_folders(self):
+        self.check("unsure", "popd && git checkout -b fix gone; git push -f origin HEAD", "cd nope; git checkout -b feat; git push -f",
+                   "cd - && git switch -c feat; git push")
+        self.check(None, "cd $D && git switch -c x && git push", "cd $D; git switch -c x; git push")
+        self.on("feat")
+        self.check("unsure", "git checkout -q main || popd && git switch -c feat; git push -u origin HEAD")
+
+    def test_a_branch_or_worktree_that_exists_already(self):
+        self.on("feat")
+        self.check("here", "git switch main && git branch feat && git switch feat; git push",
+                   "git switch -C fix && git switch main && git branch fix && git switch feat; git push",
+                   "git worktree add ../w feat && git switch wip || git switch main; git push")
+        self.check(None, "git switch main && git branch -f feat && git switch feat; git push")
+
+    def test_a_branch_the_command_renames_or_deletes(self):
+        self.check("here", "git branch -m feat old; git switch feat; git push", "git branch -D feat; git switch feat; git push")
+        self.check(None, "git branch -m feat old; git switch old; git push", "git branch -D feat; git switch -c feat; git push")
+
+    def test_a_value_attached_to_an_option(self):
+        self.check("here", "git push -onotify", "git push -uonotify", "git push -ofoo origin HEAD")
+        self.check("named", "git -C . push -onotify origin main")
+        self.check(None, "git switch --create=fix && git push -u origin HEAD", "git switch --cre=fix && git push", "git push -fn")
+        self.on("feat")
+        self.check("named", "git -C . push -ofoo origin main", "git -C . push -o foo origin main", "git -C . push -uo foo origin main")
+        self.check("here", "git switch --force-create=main && git push", "git switch --force-create main && git push",
+                   "git checkout --orphan=main && git push", "git switch --discard-changes main && git push")
+
+    def test_a_branch_that_may_have_been_created(self):
+        self.check("here", "if a; then git branch fix feat; fi; git switch -c fix; git push",
+                   "f() { if a; then git branch fix feat; fi; git switch -c fix; }; f; git push")
+
+    def test_worktrees_share_their_branches(self):
+        git(self.fac, "worktree", "add", "-q", "-b", "wtb", str(self.tmp / "wt"))
+        self.check("here", "git -C ../wt branch fix; git switch -c fix; git push")
+        self.check(None, "git -C ../wt branch fix; git switch fix; git push")
+
+    def test_a_switch_somewhere_unknown_is_not_forgotten(self):
+        self.on("feat")
+        self.check("unsure", "git -C $D switch main; if a; then git switch -C fix; fi; git push")
+
+    def test_a_branch_the_command_made_already(self):
+        self.check("here", "git switch -c fix; git switch main; git switch -c fix; git push")
+        self.check(None, "git switch -c fix; git switch main; git switch fix; git push", "git stash branch fix && git push")
+
+    def test_functions_run_where_they_are_called(self):
+        self.check(None, "f() { git push; }", "f() { git push; }; git switch -c wip; f", "f() { git switch -c wip; }; f; git push",
+                   "function f { git push; }\ngit switch -c wip\nf")
+        self.check("here", "f() { git push; }; f", "function f() { git push; }; f")
+        self.on("feat")
+        self.check("here", "deploy() { git push -u origin HEAD; }; git switch main; deploy",
+                   "g() { git push; }; f() { g; f; }; git switch main; f", "f() { f() { git switch main; git push; }; f; }; f")
+        self.check("named", "f() { if a; then git push origin main; fi; }; f x", "f() { git push origin main", "f() ( git push origin main )")
+
+    def test_a_branch_open_in_another_worktree(self):
+        git(self.fac, "worktree", "add", "-q", str(self.tmp / "wt"), "feat")
+        self.check("here", "git switch feat; git push", "git switch -c fix nonexist; git push")
+        self.check(None, "git switch feat && git push", "git switch --ignore-other-worktrees feat; git push",
+                   "git switch -c fix feat; git push")
+
+    def test_a_new_worktree(self):
+        self.check(None, "git worktree add -b fix ../fix && cd ../fix && git push -u origin HEAD",
+                   "git worktree add ../fix -b fix origin/main && git -C ../fix push -u origin HEAD",
+                   "git worktree add ../fix && cd ../fix && git push", "git worktree add ../w feat && cd ../w && git push")
+        self.check("here", "git worktree add ../fix && git push", "git worktree add -f ../w main && cd ../w && git push")
+
+    def test_a_new_worktree_that_git_would_refuse(self):
+        self.check("unsure", "git worktree add -b feat ../f; cd ../f; git push")
+        self.check(None, "git worktree add ../f -b fix && cd ../f/sub && git push -u origin HEAD")
+        self.check("here", "git worktree add ../f2 feat && git switch feat; git push")
+        git(self.fac, "worktree", "add", "-q", "-b", "wtb", str(self.tmp / "wt"))
+        self.check("unsure", "git worktree add ../f wtb; cd ../f; git push")
+        self.check("here", "cd ../wt | cat; git push")
+
+    def test_other_ways_to_change_the_branch(self):
+        self.check(None, "git branch fix && git switch fix && git push -u origin HEAD", "git branch -f fix main; git switch fix; git push",
+                   'git switch -c "fix-$(date +%s)" && git push -u origin HEAD', "git checkout -b fix-$N; git push")
+        self.check("unsure", 'git switch -c "$B" && git push', 'git switch -c "ma$B" && git push')
+        self.on("feat")
+        self.check("here", "git rebase feat main && git push", "git branch -Mq main && git push -f origin HEAD",
+                   "git symbolic-ref HEAD refs/heads/main && git push")
+        self.check(None, "git rebase main && git push -f", "git rebase --onto main feat && git push", "git rebase -i main; git push")
+
+    def test_moving_between_folders(self):
+        self.on("feat")
+        (self.fac / "sub").mkdir()
+        self.check(None, 'cd "$(git rev-parse --show-toplevel)" && git push', "cd $PWD/sub && git push", "cd $(pwd) && git push",
+                   "cd sub && ls && cd - && git push", "pushd sub && ls && popd && git push",
+                   'git -C "$(git rev-parse --show-toplevel)" push')
+        self.check("here", 'git -C "$PWD" switch main && git push', 'git -C "$(git rev-parse --show-toplevel)" switch main && git push',
+                   '(cd "$PWD" && git switch main); git push', f"cd {self.out} && cd - && git switch main && git push")
+        self.check("unsure", "git -C $D switch main && git push", "cd $D && cd ../x && git push")
+        self.check(None, "git -C $D switch fix && git push", "cd $A && git switch main; cd $B && git switch -c x && git push")
+        self.check("unsure", "git switch -c fix && git -C $R switch main && git push")
+        self.check("here", "git checkout --conflict merge main; git push")
+
+    def test_other_spellings_of_the_current_branch(self):
+        names = ('"$(git branch --show-current 2>/dev/null)"', "`git branch --show-current`", "$(git rev-parse --abbrev-ref @)",
+                 "$(git symbolic-ref HEAD)", "$(git symbolic-ref --short -q HEAD)", "$(git -C . branch --show-current)",
+                 'HEAD:"$(git branch --show-current)"', "HEAD:refs/heads/$(git rev-parse --abbrev-ref HEAD)")
+        self.check("here", *("git push origin " + n for n in names))
+        self.on("feat")
+        self.check(None, *("git push origin " + n for n in names))
+        self.check("named", "git push origin {main,feat}", "git push origin {feat,HEAD:main}")
+        self.check(None, "git push origin {feat,fix}")
+
+    def test_settings_written_by_the_command(self):
+        self.on("feat")
+        self.check("here", "git config remote.origin.push HEAD:main && git push", "git config set push.default matching; git push",
+                   "git branch -u origin/main && git -c push.default=upstream push",
+                   "git branch --set-upstream-to=origin/main; git -c push.default=upstream push",
+                   "git switch -c x origin/main && git -c push.default=upstream push",
+                   "git switch -c x origin/main && git -c push.default=upstream push origin x")
+        self.check(None, "git config push.autoSetupRemote true && git push", "git config push.default current && git push",
+                   "git switch -c x && git -c push.default=upstream push -u origin x")
+
+    def test_a_detached_head_with_settings(self):
+        git(self.fac, "switch", "-q", "--detach")
+        self.check("here", "git -c push.default=matching push", "git -c remote.origin.mirror=true push",
+                   "git -c remote.origin.push=HEAD:main push", "git -c remote.origin.push=refs/heads/*:refs/heads/* push",
+                   "git -c remote.origin.push=: push")
+        self.check(None, "git push", "git push origin HEAD:x")
+
+    def test_pushes_that_send_nothing(self):
+        self.check(None, "echo Now run git push", "git push --dry-run", "git push -n", "git push --help", "git push --all --dry-run",
+                   "which git push", "git branch --merged | xargs git push origin --delete")
+        self.check("named", "git send-pack origin main", "git subtree push --prefix=x origin main", "git subtree push -P x origin main",
+                   "echo x | xargs git push origin main")
+        self.check(None, "git subtree push --prefix=x origin pages")
+
+    def test_the_branch_cant_be_worked_out(self):
+        self.check("unsure", "git switch - && git push", "git switch $B && git push", "git checkout @{-1} && git push",
+                   "cd $D && git push", "cd gone && git push", "gh pr checkout 5 && git push", "cd - && git push",
+                   "env -C x git push", "git -C $D push", "popd && git push", "git checkout - && git push")
+        self.check(None, "cd $D && git switch -c x && git push -u origin HEAD", "cd $D && git push origin feat",
+                   "git switch - && git push origin feat")
+        self.assertEqual(push_rule.look("git push", None), "unsure")
+
+    def test_folders(self):
+        wt = self.tmp / "wt"
+        git(self.fac, "worktree", "add", "-q", str(wt), "feat")
+        self.check(None, f"cd {wt} && git push", f"git -C {wt} push", f"cd {self.tmp} && cd wt && git push",
+                   f"pushd {wt} && git push", f"(cd {self.fac}); cd {wt}; git push", f"GIT_DIR={wt}/.git git push")
+        self.check("here", f"cd {self.fac} && git push", f"git -C {self.fac} push", f"(cd {self.fac} && git push)",
+                   f"cd {self.fac}/.factory && git push", cwd=wt)
+        self.check(None, f"(cd {self.fac} && ls); git push", f"X=$(cd {self.fac} && ls); git push",
+                   f"cd {self.fac} && git switch main; cd {wt} && git push", cwd=wt)
+        link = self.out / "link"
+        (self.fac / "sub").mkdir()
+        link.symlink_to(self.fac / "sub")
+        self.check("here", "cd -P link/.. && git push", "git -C link/.. push", "cd link && git push", cwd=self.out)
+        self.check(None, "cd link/.. && git push", cwd=self.out)
+
+    def test_git_settings_that_send_the_branch_elsewhere(self):
+        self.on("feat")
+        git(self.fac, "branch", "-q", "--set-upstream-to=origin/main")
+        self.check(None, "git push", "git push origin feat")
+        self.check("here", "git -c push.default=upstream push")
+        git(self.fac, "config", "push.default", "upstream")
+        self.check("here", "git push", "git push origin HEAD", "git push origin feat")
+        self.check(None, "git push origin feat:feat")
+        git(self.fac, "config", "push.default", "matching")
+        self.check("here", "git push")
+        self.check(None, "git push origin HEAD")
+        git(self.fac, "config", "push.default", "nothing")
+        self.check(None, "git push")
+        git(self.fac, "config", "--unset", "push.default")
+        git(self.fac, "config", "remote.origin.push", "HEAD:refs/heads/main")
+        self.check("here", "git push")
+        git(self.fac, "config", "remote.origin.push", "refs/heads/feat:refs/heads/main")
+        self.check("here", "git push", "git push origin feat")
+        git(self.fac, "config", "remote.origin.push", "refs/heads/feat:refs/for/review")
+        self.check(None, "git push")
+        git(self.fac, "config", "--unset", "remote.origin.push")
+        git(self.fac, "config", "remote.origin.mirror", "true")
+        self.check("here", "git push")
+
+    def test_the_merges_api(self):
+        self.check("api", "gh api -X POST repos/o/r/merges", "gh api repos/{owner}/{repo}/merges -f base=main",
+                   'gh api "repos/$O/$R/merges" -f base=main', "gh api /repos/$FULL/merges", "bash -c 'gh api repos/o/r/merges'",
+                   "gh api repos/$(gh repo view -q .x)/merges", "curl -d '{}' https://api.github.com/repos/o/r/merges",
+                   "gh api --method POST repos/o/r/merges?x=1", "curl -X POST $GITHUB_API_URL/repos/o/r/merges",
+                   'gh api -X POST "$API/repos/o/r/merges"', "curl ${API:-https://x}/repos/o/r/merges",
+                   "curl --url=https://api.github.com/repos/o/r/merges", "curl --url https://api.github.com/repos/o/r/merges")
+        self.check(None, "gh api repos/o/r/merges-list", "gh api repos/o/r/contents/merges.md", "cat repos/o/r/merges")
+
+    def test_the_most_serious_wins(self):
+        self.check("named", "git push; git switch -; git push; git push origin main")
+        self.check("here", "git switch - ; git push; git switch main; git push")
+
+    def test_failures_are_unsure(self):
+        self.check("unsure", "$(" * 5000 + "git push")
+        self.check(None, "$(" * 5000)
+        deep = "; " + "(" * 45 + "a" + ")" * 45
+        self.check("api", "gh api -X POST repos/o/r/merges" + deep, "curl $API/repos/o/r/merges" + deep)
+        self.check(None, "cat repos/o/r/merges" + deep)
+        bad = self.tmp / "bin"
+        bad.mkdir()
+        (bad / "git").write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+        (bad / "git").chmod(0o755)
+        g = Git(1)
+        g.env["PATH"] = str(bad)
+        old, os.environ["PATH"] = os.environ["PATH"], str(bad)
+        try:
+            t = time.time()
+            self.check("unsure", "git push; git push; git push origin HEAD", git=g)
+            self.check("named", "git push origin main", git=g)
+            self.check(None, "git push origin feat", git=g)
+            self.assertLess(time.time() - t, 4)
+        finally:
+            os.environ["PATH"] = old
+
+
+class PushGuardTest(PushRepos):
+    """The real hook script."""
+
+    def decision(self, cmd, cwd=None, python=sys.executable, project=None):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        if project:
+            env["CLAUDE_PROJECT_DIR"] = str(project)
+        p = subprocess.run([python, str(HOOKS / "merge_guard.py")], env=env, text=True, capture_output=True,
+                           input=json.dumps({"cwd": str(cwd or self.fac), "tool_name": "Bash", "tool_input": {"command": cmd}}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        if not p.stdout.strip():
+            return None, ""
+        out = json.loads(p.stdout)["hookSpecificOutput"]
+        return out["permissionDecision"], out["permissionDecisionReason"]
+
+    FORMS = ("git push", "git push -u origin HEAD", "git -C . push origin main", "git -c a=b push origin main", "git push --all",
+             "git push --mirror", 'bash -c "git push origin main"', "(cd . && git push origin main)",
+             "gh api -X POST repos/o/r/merges")
+    ORDINARY = ("git push -u origin feat", "git switch -c fix && git push -u origin HEAD", 'git commit -m "x: git push --all"',
+                "git stash push", "git push origin --tags", "git pull", "gh pr view 5")
+
+    def test_inside(self):
+        for cmd in self.FORMS:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd)[0], "deny")
+        for cmd in self.ORDINARY:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd), (None, ""))
+        self.on("feat")
+        self.assertEqual(self.decision("git push"), (None, ""))
+
+    def test_the_messages(self):
+        self.assertEqual(self.decision("git push")[1],
+                         "Factory policy: no direct pushes to the default branch — this push could land on it. Open a PR "
+                         "with `fx pr`, or name your feature branch: `git push -u origin <branch>`.")
+        self.assertEqual(self.decision("git switch - && git push")[1],
+                         "Factory policy: the guard can't tell which branch this push would send. Name it: "
+                         "`git push -u origin <branch>`.")
+        self.assertIn("open a PR with `fx pr`", self.decision("git push --all")[1])
+        self.assertIn("merge only with `fx merge <pr>`", self.decision("gh api repos/o/r/merges")[1])
+
+    def test_outside_nothing_new_is_blocked(self):
+        for cmd in ("git push origin main && curl https://x.com/merges", "git push", "git push -u origin HEAD", "git -C . push origin main", "git push --all", "git push --mirror",
+                    'bash -c "git push origin main"', "cd $D && git push", "mkdir b && cd b && git push", "git switch - && git push"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd, cwd=self.plain), (None, ""))
+
+    def test_outside_a_named_push_that_cant_be_checked_asks(self):
+        for cmd in ("git -C $D push origin main", 'bash -c "cd $D && git push origin main"', "git push --mirror work:o/r",
+                    "gh api -X POST repos/other/repo/merges"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd, cwd=self.plain)[0], "ask")
+
+    def test_from_outside_into_a_factory_repo(self):
+        link = self.out / "link"
+        (self.fac / "sub").mkdir()
+        link.symlink_to(self.fac / "sub")
+        for cmd in (f"cd {self.fac} && git push", f"git -C {self.fac} push origin main", "cd -P link/.. && gh pr merge 5",
+                    "git -C link/.. push origin main"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd, cwd=self.out)[0], "deny")
+        self.assertEqual(self.decision("git push", cwd=self.plain, project=self.fac)[0], "deny")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "no system python")
+    def test_old_python(self):
+        self.assertEqual(self.decision("git push", python="/usr/bin/python3")[0], "deny")
+        self.assertEqual(self.decision("git push origin feat", python="/usr/bin/python3"), (None, ""))
+
+    def test_a_huge_command_is_quick(self):
+        texts = ["git push " * 11000, "git push origin feat; " * 4500, "'x'" * 33000, '"' * 60001, "$(git push origin feat) " * 4000,
+                 "<<a " * 25000, "((" * 50000, "`a` " * 25000, "git -c " * 14000, "git switch -c a; git push; " * 3500,
+                 "bash -c 'git push origin feat'; " * 3000, "cd a; git push origin feat; " * 3500, "a" * 100000,
+                 "git commit -m \"$(cat <<'E'\n" + "text; it's \"quoted\" git push\n" * 3500 + "E\n)\" && git push origin feat",
+                 "repos/" * 16000 + "/merges", "echo; " + "x git a " * 12000 + "; git push", "f() { " * 12000, "f() { f; f; }; f; git push;" * 3000,
+                 "f() { g; g; }; g() { h; h; }; h() { f; f; }; f; " * 1500, "if a; then git switch x; fi; git push; " * 2500, "\\" * 100000, "${a" * 30000, "git push origin " + "a/" * 50000]
+        texts += ["[ -d $a ] && cd $a; " * 4000 + "git push", "if [ x ]; then cd $d; fi; " * 3500 + "git push",
+                  "cd $a; " * 14000 + "git push", "}\n" * 40000 + "git push", "{ " * 20000 + "a; " + "}; " * 20000 + "git push",
+                  "{ a; }; " * 11000 + "git push", "f() { return; }; f; " * 5000 + "git push", "x || { a; exit; }; " * 5000 + "git push"]
+        slow, old = [], ["/usr/bin/python3"] if os.path.exists("/usr/bin/python3") else []
+        for text in texts:
+            for python in [sys.executable] + (old if "$" in text[:20] else []):
+                t = time.time()
+                self.decision(text, python=python)
+                if time.time() - t > 5:
+                    slow.append((python, text[:20], time.time() - t))
+        self.assertEqual(slow, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

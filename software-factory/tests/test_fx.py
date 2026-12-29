@@ -3762,6 +3762,7 @@ class VersionTest(unittest.TestCase):
         scripts = [os.path.join(ROOT, "scripts", "fx"),
                    os.path.join(ROOT, "scripts", "install_agents.py"),
                    os.path.join(ROOT, "hooks", "factory_scope.py"),  # both guards import it
+                   os.path.join(ROOT, "hooks", "push_rule.py"),  # the merge guard imports it
                    os.path.join(ROOT, "hooks", "merge_guard.py"),
                    os.path.join(ROOT, "hooks", "run_guard.py")]
         seen = False
@@ -4969,6 +4970,11 @@ try:
     from test_factory_scope import FactoryScopeTest, HookScopeTest
 except ModuleNotFoundError as e:
     if e.name != "test_factory_scope":
+        raise
+try:
+    from test_push_rule import PushGuardTest, PushLookTest, PushReadTest
+except ModuleNotFoundError as e:
+    if e.name != "test_push_rule":
         raise
 
 
@@ -8201,6 +8207,221 @@ class QaProgressTest(RunsBase):
                          ("stalled", "no file change for 30m"))
         self.assertEqual(self.evaluate_at("build", idle),
                          ("stalled", "no file change for 20m"))
+
+
+class SetupProtectionTest(FxBase):
+    """`fx setup` on a branch that may already be protected: keep every rule, add only what the factory needs."""
+    GATE = {"context": "factory/review-gate", "app": None}
+    CI = {"context": "ci/build", "app": {"id": "APP_1"}}
+    # a team's own strict rule, with settings REST's GET never shows (deployments, force-push exceptions)
+    TEAM = dict(
+        id="BPR_1", pattern="main", allowsDeletions=True, allowsForcePushes=True, blocksCreations=True,
+        dismissesStaleReviews=True, isAdminEnforced=False, lockAllowsFetchAndMerge=False, lockBranch=False,
+        requireLastPushApproval=True, requiredApprovingReviewCount=2, requiredDeploymentEnvironments=["staging"],
+        requiresApprovingReviews=True, requiresCodeOwnerReviews=True, requiresCommitSignatures=True,
+        requiresConversationResolution=False, requiresDeployments=True, requiresLinearHistory=True,
+        requiresStatusChecks=True, requiresStrictStatusChecks=True, restrictsPushes=True,
+        restrictsReviewDismissals=True, requiredStatusChecks=[CI], pushAllowances=3, reviewDismissalAllowances=1,
+        bypassPullRequestAllowances=1, bypassForcePushAllowances=0)
+    NEEDED = dict(requiresConversationResolution=True, isAdminEnforced=True, allowsForcePushes=False,
+                  allowsDeletions=False)
+
+    def rule(self, **kw):
+        self.patch_state(rule=dict(self.TEAM, **kw))
+
+    def bare(self, **kw):
+        """Protected, but with nothing switched on except what `kw` says."""
+        off = {k: False for k, v in self.TEAM.items() if isinstance(v, bool)}
+        self.rule(**dict(off, requiredStatusChecks=[], requiredDeploymentEnvironments=[],
+                         requiredApprovingReviewCount=None, pushAllowances=0, reviewDismissalAllowances=0,
+                         bypassPullRequestAllowances=0, **kw))
+
+    def writes(self):
+        """Every protection write sent to GitHub."""
+        return [c for c in self.st()["calls"] if c[0] == "api" and (
+            ("-X" in c and "/protection" in c[1]) or any("updateBranchProtectionRule" in x for x in c))]
+
+    def setup_stops(self, *args):
+        p = self.fx("setup", *args, ok=None)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        return [l for l in p.stdout.splitlines() if l.startswith("protection:")][0]
+
+    def test_keeps_every_existing_rule_and_prints_what_it_added(self):
+        self.rule()
+        out = self.fx("setup").stdout
+        self.assertEqual(self.st()["rule"], dict(self.TEAM, **self.NEEDED, requiredStatusChecks=[self.CI, self.GATE]))
+        self.assertIn("protection: main -> added: conversation resolution required, admins included, "
+                      "force pushes blocked, deletions blocked, required check 'factory/review-gate'; "
+                      "existing rules kept", out)
+        self.assertNotIn("PUT", [x for c in self.writes() for x in c])
+
+    def test_sends_only_what_is_missing(self):
+        self.rule(**dict(self.NEEDED, allowsDeletions=True), requiredStatusChecks=[self.CI, self.GATE])
+        out = self.fx("setup").stdout
+        self.assertIn("added: deletions blocked; existing rules kept", out)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertNotIn("isAdminEnforced", " ".join(self.writes()[0]))
+
+    def test_second_run_changes_nothing(self):
+        self.rule()
+        self.fx("setup")
+        before, n = self.st()["rule"], len(self.writes())
+        out = self.fx("setup").stdout
+        self.assertIn("protection: main -> already has what the factory needs; nothing changed", out)
+        self.assertEqual((self.st()["rule"], len(self.writes())), (before, n))
+
+    def test_second_run_after_a_fresh_setup_changes_nothing(self):
+        self.fx("setup")
+        self.assertEqual(len(self.writes()), 1)
+        self.assertIn("nothing changed", self.fx("setup").stdout)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_unprotected_branch_gets_the_same_put_as_before(self):
+        out = self.fx("setup").stdout
+        self.assertEqual(self.st()["protection"], {
+            "required_status_checks": {"strict": False, "contexts": ["factory/review-gate"]}, "enforce_admins": True,
+            "required_pull_request_reviews": None, "restrictions": None, "required_conversation_resolution": True,
+            "allow_force_pushes": False, "allow_deletions": False})
+        self.assertIn("labels: ok\nprotection: main -> conversation resolution required, admins included, "
+                      "required check 'factory/review-gate'\n", out)
+
+    def test_gate_check_is_switched_on_when_the_rule_has_no_checks(self):
+        self.bare()
+        self.fx("setup")
+        r = self.st()["rule"]
+        self.assertEqual((r["requiresStatusChecks"], r["requiresStrictStatusChecks"], r["requiredStatusChecks"]),
+                         (True, False, [self.GATE]))
+        self.assertFalse(r["requiresApprovingReviews"])
+
+    def test_no_gate_check_neither_adds_nor_removes_it(self):
+        self.rule()
+        self.assertNotIn("review-gate", self.fx("setup", "--no-gate-check").stdout)
+        self.assertEqual(self.st()["rule"]["requiredStatusChecks"], [self.CI])
+        self.rule(requiredStatusChecks=[self.CI, self.GATE])
+        self.fx("setup", "--no-gate-check")
+        self.assertEqual(self.st()["rule"]["requiredStatusChecks"], [self.CI, self.GATE])
+
+    def test_no_gate_check_on_an_unprotected_branch(self):
+        self.fx("setup", "--no-gate-check")
+        self.assertIsNone(self.st()["protection"]["required_status_checks"])
+
+    def test_require_pr_adds_the_rule_only_when_there_is_none(self):
+        self.bare()
+        self.assertIn("pull request required", self.fx("setup", "--require-pr").stdout)
+        r = self.st()["rule"]
+        self.assertEqual((r["requiresApprovingReviews"], r["requiredApprovingReviewCount"]), (True, 0))
+        self.rule()
+        self.assertNotIn("pull request required", self.fx("setup", "--require-pr").stdout)
+        self.assertEqual(self.st()["rule"]["requiredApprovingReviewCount"], 2)
+
+    def test_require_pr_on_an_unprotected_branch(self):
+        self.fx("setup", "--require-pr")
+        self.assertEqual(self.st()["protection"]["required_pull_request_reviews"],
+                         {"required_approving_review_count": 0})
+
+    def test_unreadable_protection_is_never_overwritten(self):
+        for err in ([404, "Not Found"], [404, "Branch not found"], [403, "Resource not accessible"],
+                    [500, "Server Error"]):
+            self.rule()
+            self.patch_state(protection_get_error=err)
+            line = self.setup_stops()
+            self.assertIn("protection: NOT APPLIED on main", line)
+            self.assertIn("could not be read", line)
+            self.assertIn(err[1], line)
+            self.assertEqual((self.writes(), self.st()["rule"]), ([], self.TEAM), err)
+
+    def test_a_rule_graphql_cannot_show_stops_setup(self):
+        for knob in ({"rule_hidden": True}, {"rule_hidden": False, "rule_read_fail_at": 2}):
+            self.rule()
+            self.patch_state(**knob)
+            self.assertIn("could not be read", self.setup_stops())
+            self.assertEqual(self.writes(), [])
+
+    def test_a_rule_shared_with_other_branches_is_left_alone(self):
+        self.rule(pattern="ma*")
+        line = self.setup_stops()
+        self.assertIn("'ma*'", line)
+        self.assertIn("other branches", line)
+        self.assertEqual(self.writes(), [])
+
+    def test_a_shared_rule_with_everything_needed_is_fine(self):
+        self.rule(pattern="ma*", requiredStatusChecks=[self.GATE], **self.NEEDED)
+        self.assertIn("nothing changed", self.fx("setup").stdout)
+
+    def test_a_setting_lost_by_the_write_is_named(self):
+        self.rule()
+        self.patch_state(rule_update_drops={"requiresCommitSignatures": False, "requiredApprovingReviewCount": 1,
+                                            "requiredStatusChecks": [], "pushAllowances": 2})
+        line = self.setup_stops()
+        for x in ("signed commits (was on)", "required approvals (was 2)", "required check 'ci/build'",
+                  "push allowances (was 3)"):
+            self.assertIn(x, line)
+
+    def test_a_check_untied_from_its_app_is_named(self):
+        self.rule()
+        self.patch_state(rule_update_drops={"requiredStatusChecks": [{"context": "ci/build", "app": None}]})
+        self.assertIn("required check 'ci/build'", self.setup_stops())
+
+    def test_a_setting_that_did_not_take_is_named(self):
+        self.rule()
+        self.patch_state(rule_update_drops={"allowsDeletions": True})
+        self.assertIn("NOT added: deletions blocked (GitHub accepted it, but it did not take effect)",
+                      self.setup_stops())
+
+    def test_refused_update_changes_nothing(self):
+        self.rule()
+        self.patch_state(rule_update_error="Must have admin rights to Repository.")
+        self.assertIn("Must have admin rights", self.setup_stops())
+        self.assertEqual(self.st()["rule"], self.TEAM)
+
+    def test_a_write_that_landed_behind_an_error_is_reported_as_added(self):
+        self.rule()
+        self.patch_state(rule_update_lands_then_fails=True)
+        line = self.setup_stops()  # the check is not attempted after an error
+        self.assertIn("protection: main -> added: conversation resolution required, admins included, "
+                      "force pushes blocked, deletions blocked; NOT added: required check", line)
+        self.assertNotIn("NOT APPLIED", line)
+        self.assertIn("added: required check 'factory/review-gate'; existing rules kept", self.fx("setup").stdout)
+
+    def test_a_loss_behind_an_error_is_named(self):
+        self.rule()
+        self.patch_state(rule_update_lands_then_fails=True, rule_update_drops={"requiresCommitSignatures": False})
+        self.assertIn("signed commits (was on)", self.setup_stops())
+
+    def test_an_error_that_cannot_be_checked_does_not_claim_anything(self):
+        self.rule()
+        self.patch_state(rule_update_lands_then_fails=True, rule_read_fail_at=2)
+        line = self.setup_stops()
+        self.assertIn("could not be checked", line)
+        self.assertNotIn("NOT APPLIED", line)
+        self.assertNotIn("-> added", line)
+
+    def test_refused_check_says_what_was_added_and_what_was_not(self):
+        self.rule()
+        self.patch_state(contexts_error=[422, "Validation Failed"])
+        line = self.setup_stops()
+        self.assertIn("added: conversation resolution required", line)
+        self.assertIn("NOT added: required check 'factory/review-gate' (", line)
+        self.assertIn("Validation Failed", line)
+
+    def test_unverified_write_is_not_called_done(self):
+        self.rule()
+        self.patch_state(rule_read_fail_at=2)
+        self.assertIn("could not be checked", self.setup_stops())
+
+    def test_force_push_exceptions_are_kept_and_mentioned(self):
+        self.rule(bypassForcePushAllowances=2, allowsForcePushes=False)
+        self.assertIn("note: 2 force-push exception(s) on main were kept", self.fx("setup").stdout)
+        self.assertEqual(self.st()["rule"]["bypassForcePushAllowances"], 2)
+
+    def test_the_named_branch_is_the_one_changed(self):
+        self.rule(pattern="develop")
+        self.assertIn("protection: develop -> added:", self.fx("setup", "--branch", "develop").stdout)
+
+    def test_refused_put_still_says_not_applied(self):
+        self.patch_state(protection_put_error=[403, "Forbidden"])
+        self.assertIn("NOT APPLIED on main", self.setup_stops())
 
 
 if __name__ == "__main__":

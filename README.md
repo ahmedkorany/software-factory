@@ -52,7 +52,7 @@ A Claude Code plugin marketplace by Ahmed Korany.
    /software-factory:setup
    ```
 
-   For the project board, add its number: `/software-factory:setup --board <project number>`. If the repo already has branch protection, read [what setup changes](#-what-it-changes-on-your-machine) first.
+   For the project board, add its number: `/software-factory:setup --board <project number>`. Existing branch protection is kept; see [what setup changes](#-what-it-changes-on-your-machine).
 
    Commit the `.factory/config.json` it writes.
 
@@ -65,7 +65,7 @@ A Claude Code plugin marketplace by Ahmed Korany.
 - **Two hooks on Claude Code's Bash tool.** In repos you set up, they block merges that skip the gate, direct pushes to the default branch, resolving or deleting review comments by hand, and raw `pkill`.
 - **Your other repos are left alone.** There, a hook asks you only when a merge, a push to the default branch or a change to review comments aims at a repo it can't check, or when a command waives a review comment.
 - **`setup` changes the GitHub repo:** it adds labels and turns on automatic branch deletion after merge.
-- **⚠️ `setup` replaces the default branch's protection rules.** If the branch already has some, its required checks, required reviews and push restrictions are dropped. Note them first, and add them again afterwards.
+- **`setup` keeps the default branch's protection rules and adds what the factory needs:** resolved conversations, admins included, the `factory/review-gate` check, no force pushes and no deletions. It prints what it added; a second run changes nothing. If it can't read the current rules, or a rule also covers other branches, it leaves them alone and says so.
 - **fx reads and writes GitHub through your own `gh` login.**
 
 *Details and known limits: [What blocks a merge](software-factory/README.md#-what-blocks-a-merge).*
