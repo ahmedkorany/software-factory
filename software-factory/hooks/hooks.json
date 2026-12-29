@@ -1,0 +1,26 @@
+{
+  "description": "Software Factory guards: no merge without the fx gate; runs only through fx run/wait/kill/runs; waivers need owner approval",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/merge_guard.py"],
+            "onFailure": "block",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/run_guard.py"],
+            "onFailure": "block",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

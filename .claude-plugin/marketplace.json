@@ -1,0 +1,11 @@
+{
+  "name": "korany-skills",
+  "owner": { "name": "Ahmed Korany" },
+  "plugins": [
+    {
+      "name": "software-factory",
+      "source": "./software-factory",
+      "description": "Superpowers as a GitHub software factory: specs and tasks as prioritized issues with dependencies and parallel waves, PRs that close their tasks, debate reviews as PR threads, merge only when every thread is resolved."
+    }
+  ]
+}
