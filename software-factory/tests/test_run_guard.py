@@ -160,7 +160,7 @@ class RunGuardTest(unittest.TestCase):
 
     def test_hooks_json(self):
         hooks = json.loads(HOOKS_JSON.read_text())
-        entries = [e for e in hooks["hooks"]["PreToolUse"] if e.get("matcher") == "Bash"]
+        entries = [e for e in hooks["hooks"]["PreToolUse"] if e.get("matcher") == "Bash|Monitor"]
         self.assertEqual(len(entries), 1)
         commands = [hook["args"][0] for entry in entries for hook in entry["hooks"]]
         self.assertTrue(any(c.endswith("merge_guard.py") for c in commands), commands)

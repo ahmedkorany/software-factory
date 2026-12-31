@@ -18,7 +18,7 @@ GitHub is the system of record. `fx` does every GitHub read/write; you run one c
 | set up QA / test environments | `${CLAUDE_PLUGIN_ROOT}/skills/qa-setup/SKILL.md` |
 | publish / add the spec to GitHub | `${CLAUDE_PLUGIN_ROOT}/skills/spec/SKILL.md` |
 | turn spec into tasks / plan / issues | `${CLAUDE_PLUGIN_ROOT}/skills/tasks/SKILL.md` |
-| build / implement / next tasks | `${CLAUDE_PLUGIN_ROOT}/skills/build/SKILL.md` |
+| build / implement / next tasks [--mode per_task\|wave\|plan] | `${CLAUDE_PLUGIN_ROOT}/skills/build/SKILL.md` |
 | open a PR for task(s) | `${CLAUDE_PLUGIN_ROOT}/skills/pr/SKILL.md` |
 | review a PR | `${CLAUDE_PLUGIN_ROOT}/skills/review/SKILL.md` |
 | QA / test a PR | `${CLAUDE_PLUGIN_ROOT}/skills/qa/SKILL.md` |
@@ -27,15 +27,16 @@ GitHub is the system of record. `fx` does every GitHub read/write; you run one c
 | backfill the catalog for an existing app | `${CLAUDE_PLUGIN_ROOT}/skills/cases-backfill/SKILL.md` |
 | merge | `${CLAUDE_PLUGIN_ROOT}/skills/merge/SKILL.md` |
 | status / board / what's next | `${CLAUDE_PLUGIN_ROOT}/skills/status/SKILL.md` |
-| what's next for a PR | run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx next <PR>` — ask-owner → send the owner ONE message (fx's budget line, what is left, your recommendation) and stop; name what one more round costs; only after their yes run `fx intake N --extend --owner --why "<their answer>"` (one more round of each kind), never on your own · review → review stage · address → address stage · verify → review stage with lens `verify` on the commits since the review · qa → qa stage · qa-carry → run `scripts/fx qa-carry <PR>` (qa stage, no agents) · cases → cases stage, "PR #" mode · fix-ci / resolve-conflicts → fix on the branch with superpowers:systematic-debugging, then `fx next` · wait → wait, then `fx next` · merge → merge stage · done → nothing |
+| what's next for a PR | run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx next <PR>` — ask-owner → send the owner ONE message (fx's budget line, what is left, your recommendation) and stop; name what one more round costs; only after their yes run `fx intake N --extend --owner --why "<their answer>"` (one more round of each kind), never on your own (if the reason names the commit limit, relay its advice to squash or split and stop without extending) · review → review stage · address → address stage · verify → review stage with lens `verify` on the commits since the review · qa → qa stage · qa-carry → run `scripts/fx qa-carry <PR>` (qa stage, no agents) · cases → cases stage, "PR #" mode · fix-ci / resolve-conflicts → if the reason names `--undo`, run `fx ready-pr <PR> --undo` first; fix on the branch with superpowers:systematic-debugging, then `fx next` · ready-pr → run `fx ready-pr <PR>`, then `fx next` again in about 2 minutes · wait → wait, then `fx next` · merge → merge stage · done → nothing |
 | version / which version is installed | `${CLAUDE_PLUGIN_ROOT}/skills/version/SKILL.md` |
 
 Lifecycle per task: Backlog → Ready → In Progress → In Review → QA → Done. fx moves board cards itself after every step (`fx sync` fixes any drift).
+With `delivery.mode` set to `wave` or `plan`, the build stage checks each task locally and opens one PR from the integration branch.
 
 ## Hard rules
 
 - **Lanes:** follow the lane `fx next` names — never add reviewers, stages or QA groups beyond it, and never pick a lane lower than the work's risk. A lane only goes up; only the owner lowers it (`fx intake N --lane L --owner`). When `fx next` says `cases` on a quick-lane PR, the change needs a test case: run `fx intake N --lane standard` first, then the cases stage.
-- Merge only through `fx merge`. A hook blocks `gh pr merge`, merge API calls and pushes to the default branch. The gate needs: a fresh review, zero open threads, QA passed on the latest commit, green checks.
+- Merge PRs only through `fx merge`. An eligible task may land without a PR through `fx land` when `land.enabled` is on and the owner approves that landing. A hook blocks `gh pr merge`, merge API calls and pushes to the default branch. The gate needs a fresh review, zero open threads, QA passed on the latest commit, and green checks. A draft goes through `ready-pr` before merge.
 - QA runs only when `fx next` says `qa` — once per PR, after the last review fix (a QA failure fix re-runs only the failed groups + one smoke e2e in a repo without a qa-map). When `fx next` says `qa-carry`, run `scripts/fx qa-carry <PR>` and dispatch no QA agents. In a repo with `.factory/qa-map.json`, the QA scope is the radius `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx qa-scope <PR>` prints (tests, groups, `scope#` id); the QA results carry that id as `"scope"`, and after a fix QA re-runs the failed checks + the radius over the delta since the last QA pass, as `fx next` says.
 - Resolve a review thread only with `fx reply <pr> <thread> --fixed <sha>` after the fix is pushed, or `--ignore "<reason>"` after the owner waived that specific thread in chat (a permission prompt confirms it). Never resolve a thread you disagree with — report it and let the owner decide.
 - Test-case steps and expected results change only in commits with the `Factory-Role: case-writer` trailer (the gate opens a "Case protection:" thread otherwise); the same goes for a case's `id`, `verifies`, `platform`, `status` and `known-failing`, and for setting `automation: none`. Only an owner waiver (`fx reply --ignore`) clears such a thread.

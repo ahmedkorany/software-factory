@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Which pushes land on the default branch. Run: python3 software-factory/tests/test_push_rule.py"""
 import json
+import hashlib
 import os
 import shutil
 import subprocess
@@ -513,6 +514,12 @@ class PushGuardTest(PushRepos):
         self.on("feat")
         self.assertEqual(self.decision("git push"), (None, ""))
 
+    def test_integration_branch_pushes(self):
+        """The merge guard allows named pushes of integration branches."""
+        for branch in ("wave/invoices-w1", "plan/invoices"):
+            with self.subTest(branch=branch):
+                self.assertEqual(self.decision(f"git push -u origin {branch}"), (None, ""))
+
     def test_the_messages(self):
         self.assertEqual(self.decision("git push")[1],
                          "Factory policy: no direct pushes to the default branch — this push could land on it. Open a PR "
@@ -545,6 +552,57 @@ class PushGuardTest(PushRepos):
                 self.assertEqual(self.decision(cmd, cwd=self.out)[0], "deny")
         self.assertEqual(self.decision("git push", cwd=self.plain, project=self.fac)[0], "deny")
 
+    def test_loosening_settings_ask(self):
+        """`fx settings set docs.paths …`, `docs.never`, `land.enabled`, with `--global` before or after → `ask`;
+        `fx settings set delivery.mode '"wave"'` and `fx settings` → no answer."""
+        fx = "python3 /x/scripts/fx settings"
+        loosening = (f"""{fx} set docs.paths '["**/*.md"]'""", f"""{fx} set docs.never '[]'""",
+                     f"{fx} set land.enabled true", f"{fx} set --global land.enabled true",
+                     f"""{fx} set docs.paths '["a/**"]' --global""", f"{fx} set 'land.enabled' true",
+                     f"{fx} set \\\n  land.enabled true",
+                     f"""{fx} set qa.host_only_checks '[]'""",
+                     f"""{fx} set qa.host_only_checks '[]' --global""",
+                     f"""{fx} set --global qa.host_only_checks '[]'""")
+        for cmd in loosening:
+            for cwd in (self.fac, self.plain):
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    decision, reason = self.decision(cmd, cwd=cwd)
+                    self.assertEqual(decision, "ask")
+                    self.assertIn("loosen", reason)
+        for cmd in (f"""{fx} set delivery.mode '"wave"'""", fx, "python3 /x/scripts/fx settings suggest"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd), (None, ""))
+
+    def test_a_settings_key_the_guard_cant_read_asks(self):
+        """`fx settings set` asks unless every key it is given is, literally, one that can't loosen the gate."""
+        fx = "python3 /x/scripts/fx settings"
+        for cmd in (f"{fx} set $KEY true", f'{fx} set "${{K}}" true', f"{fx} set $(cat k) true", f"{fx} set `cat k` true",
+                    f"""{fx} set "docs.paths" '[]'""", f"{fx} set 'land.enabled' true", f"""{fx} set docs"."paths '[]'""",
+                    f"{fx} set land\\.enabled true", f"{fx} set ci.drafts true", f"{fx} set delivery.mode$X true",
+                    f"{fx} set delivery.\\\nmode$X true", f"{fx} set --global $KEY true", f"{fx} set", f"echo k | xargs {fx} set",
+                    f"{fx} $G set land.enabled true", f"""{fx} "set" $KEY true""",
+                    f"""{fx} set delivery.mode '"wave"' && {fx} set $KEY true""",
+                    f"""{fx} set ci.draft_until_qa_pass true; {fx} set docs.never '[]'""",
+                    # quote/backslash-split `set` verb must ask
+                    f"{fx} s'e't land.enabled true", f"{fx} se\\t land.enabled true",
+                    f'{fx} "se"t land.enabled true', f"""{fx} s'e't delivery.mode '"wave"'""",
+                    # a redirect before `set` is not the end of the command
+                    f"{fx} &>/tmp/l set land.enabled true", f"{fx} >|/tmp/l set land.enabled true",
+                    f"{fx} &>>/tmp/l set land.enabled true", f"{fx} 2>&1 set land.enabled true",
+                    f"{fx} <&3 set land.enabled true"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd)[0], "ask")
+        for key in ("ci.draft_until_qa_pass", "delivery.mode", "github.user"):
+            for cmd in (f"{fx} set {key} x", f"{fx} set '{key}' x", f'{fx} set "{key}" x',
+                        f"{fx} set --global {key} x", f"{fx} set {key} x --global"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(self.decision(cmd), (None, ""))
+        for cmd in (fx, f"{fx} suggest", f"{fx} | grep set", f"{fx} && set -e", f"{fx} |& grep set",
+                    f"{fx} || set -e", f"{fx} 2>&1 | grep set", f"{fx} & set -e",
+                    f"""{fx} set delivery.mode '"wave"' && {fx} set github.user me"""):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd), (None, ""))
+
     @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "no system python")
     def test_old_python(self):
         self.assertEqual(self.decision("git push", python="/usr/bin/python3")[0], "deny")
@@ -568,6 +626,219 @@ class PushGuardTest(PushRepos):
                 if time.time() - t > 5:
                     slow.append((python, text[:20], time.time() - t))
         self.assertEqual(slow, [])
+
+
+class LandGuardTest(PushRepos):
+    def setUp(self):
+        super().setUp()
+        self.xdg = self.tmp / "xdg"
+        common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                         text=True, cwd=self.fac).strip()
+        name = hashlib.sha256(common.encode()).hexdigest()[:16]
+        self.note = self.xdg / "software-factory" / "land" / f"{name}-5.json"
+
+    def decision(self, cmd, omit=(), timeout=None, **overrides):
+        data = dict(cwd=str(self.fac), session_id="abc", permission_mode="default",
+                    tool_name="Bash", tool_input={"command": cmd})
+        data.update(overrides)
+        for key in omit:
+            del data[key]
+        p = self.run_payload(json.dumps(data), timeout=timeout)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)["hookSpecificOutput"] if p.stdout else {}
+
+    def run_payload(self, payload, timeout=None):
+        return subprocess.run([sys.executable, str(HOOKS / "merge_guard.py")], text=True, capture_output=True,
+                              env=dict(os.environ, XDG_CONFIG_HOME=str(self.xdg)), input=payload, timeout=timeout)
+
+    def test_land_prompts_and_denies_take_priority(self):
+        """Landing asks and describes PR and CI effects; a check is silent; a raw push still wins."""
+        out = self.decision("fx land 5")
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("No PR", out["permissionDecisionReason"])
+        out = self.decision("fx land 5 --skip-ci")
+        self.assertIn("CI will be skipped", out["permissionDecisionReason"])
+        self.assertTrue(json.loads(self.note.read_text())["skip_ci"])
+        self.assertEqual(self.decision("fx land 5 --check"), {})
+        self.assertEqual(self.decision("fx land 5 && git push origin main")["permissionDecision"], "deny")
+        self.assertFalse(self.note.exists())
+
+    def test_single_use_note_and_session_cleanup(self):
+        """A private note is written for a plain command and discarded on the next command of its session."""
+        self.assertEqual(self.decision("python3 /path/scripts/fx land 5")["permissionDecision"], "ask")
+        data = json.loads(self.note.read_text())
+        self.assertEqual(data["head"], subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.fac,
+                                                               text=True).strip())
+        self.assertEqual((data["issue"], data["session"], data["skip_ci"]), (5, "abc", False))
+        self.assertAlmostEqual(data["time"], time.time(), delta=5)
+        self.assertEqual(self.note.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.note.parent.stat().st_mode & 0o777, 0o700)
+        self.decision("pwd", session_id="other")
+        self.assertTrue(self.note.exists())
+        self.decision("pwd")
+        self.assertFalse(self.note.exists())
+
+    def test_subagent_command_keeps_session_land_note(self):
+        """A payload carrying agent_id neither clears nor writes landing notes."""
+        self.assertEqual(self.decision("fx land 5")["permissionDecision"], "ask")
+        original = self.note.read_text()
+        for agent_id in ("subagent", None):
+            with self.subTest(agent_id=agent_id):
+                self.assertEqual(self.decision("ls", agent_id=agent_id), {})
+                self.assertTrue(self.note.exists())
+                self.assertEqual(self.note.read_text(), original)
+        out = self.decision("fx land 5", agent_id="subagent")
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertEqual(self.note.read_text(), original)
+        self.decision("pwd")
+        self.assertFalse(self.note.exists())
+        self.assertEqual(self.decision("fx land 5", agent_id="subagent")["permissionDecision"], "ask")
+        self.assertFalse(self.note.exists())
+
+    def test_land_combines_with_waiver_and_settings_prompts(self):
+        """Combined land, waiver and gate-loosening commands ask once with every reason and no note."""
+        out = self.decision("fx land 5; fx reply 7 T --ignore 'waived'")
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("No PR", out["permissionDecisionReason"])
+        self.assertIn("ignored", out["permissionDecisionReason"])
+        self.assertFalse(self.note.exists())
+        out = self.decision("""fx land 5; fx settings set docs.paths '["**"]'""")
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("No PR", out["permissionDecisionReason"])
+        self.assertIn("loosen", out["permissionDecisionReason"])
+        self.assertFalse(self.note.exists())
+        out = self.decision("fx land 5; fx reply 7 T --ignore 'waived'; fx settings set land.enabled true")
+        self.assertEqual(out["permissionDecision"], "ask")
+        for phrase in ("No PR", "ignored", "loosen"):
+            self.assertIn(phrase, out["permissionDecisionReason"])
+        self.assertFalse(self.note.exists())
+        out = self.decision("fx land 5; fx reply 7 T --ignore 'waived'; git push origin main")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertFalse(self.note.exists())
+
+    def test_note_only_for_one_plain_landing(self):
+        """Compound, redirected, substituted, variable and unknown-flag forms ask without a note."""
+        for cmd in ("cd . && fx land 5", "fx land 5 && pwd", "fx land 5 > out", "fx land $N",
+                    "fx land $(cat n)", "fx land 5 --odd", "fx land 5; fx land 6", '"$FX" land 5',
+                    "\x60fx land 5\x60", "fx land 5 --no-behavior-change $(cat why)"):
+            with self.subTest(cmd=cmd):
+                out = self.decision(cmd)
+                self.assertEqual(out["permissionDecision"], "ask")
+                self.assertIn("alone", out["permissionDecisionReason"])
+                self.assertFalse(self.note.exists())
+
+    def test_nonplain_land_commands_answer_promptly_and_clear_the_old_note(self):
+        """Redirection, a trailing comment and an oversized word all ask quickly and remove a prior note."""
+        command = "python3 /path/to/local/plugins/cache/software-factory/scripts/fx land 5"
+        long_word = "python3 /" + "x" * 5000 + "/scripts/fx land 5"
+        for case, line in (("redirect", command + " 2>&1"), ("comment", command + " # ok"),
+                           ("oversized word", long_word + " 2>&1")):
+            with self.subTest(case=case):
+                self.decision("fx land 5")
+                self.assertTrue(self.note.exists())
+                started = time.monotonic()
+                out = self.decision(line, timeout=2)
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertEqual(out["permissionDecision"], "ask")
+                self.assertIn("alone", out["permissionDecisionReason"])
+                self.assertFalse(self.note.exists())
+
+    def test_session_notes_clear_before_command_parsing(self):
+        """Even a malformed Bash payload that fails command parsing cannot leave the old note behind."""
+        self.decision("fx land 5")
+        data = {"cwd": str(self.fac), "session_id": "abc", "tool_input": {"command": [1]}}
+        subprocess.run([sys.executable, str(HOOKS / "merge_guard.py")], text=True, capture_output=True,
+                       env=dict(os.environ, XDG_CONFIG_HOME=str(self.xdg)), input=json.dumps(data), timeout=2)
+        self.assertFalse(self.note.exists())
+
+    def test_non_object_payloads_fail_closed(self):
+        """A JSON value that cannot carry a hook payload fails with one plain error line."""
+        for data in (None, [], [1], "command", 5, False):
+            with self.subTest(data=data):
+                p = self.run_payload(json.dumps(data), timeout=2)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertEqual(p.stdout, "")
+                self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
+                self.assertIn("object", p.stderr)
+
+    def test_non_string_commands_clear_notes_and_fail_closed(self):
+        """A present non-string command fails after invalidating the session's saved approval."""
+        for cmd in (None, False, 0, [], [1], {"text": "pwd"}):
+            with self.subTest(cmd=cmd):
+                self.decision("fx land 5")
+                self.assertTrue(self.note.exists())
+                data = {"cwd": str(self.fac), "session_id": "abc", "tool_input": {"command": cmd}}
+                p = self.run_payload(json.dumps(data), timeout=2)
+                self.assertFalse(self.note.exists())
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertEqual(p.stdout, "")
+                self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
+                self.assertIn("command", p.stderr)
+
+    def test_missing_empty_and_non_json_commands_stay_silent(self):
+        """Absent or empty commands and invalid JSON still produce no hook decision."""
+        for payload in ("{}", '{"tool_input": {}}', '{"tool_input": {"command": ""}}', "not JSON", ""):
+            with self.subTest(payload=payload):
+                p = self.run_payload(payload, timeout=2)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def test_all_land_calls_must_check_to_stay_silent(self):
+        """Only a command whose land calls are all previews avoids the prompt."""
+        self.assertEqual(self.decision('fx land --check 5 && "$FX" land 6 --check'), {})
+        for cmd in ('fx land 5 --check && "$FX" land 6', 'fx land 5 --no-behavior-change "--check"'):
+            self.assertEqual(self.decision(cmd)["permissionDecision"], "ask")
+
+    def test_only_owner_asked_modes_leave_a_note(self):
+        """Only interactive ask modes with a session and no agent ID may leave a note."""
+        for mode in ("default", "plan", "acceptEdits", "auto"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.decision("fx land 5", permission_mode=mode)["permissionDecision"], "ask")
+                self.assertTrue(self.note.exists())
+                self.note.unlink()
+        for fields in ({"permission_mode": "dontAsk"}, {"permission_mode": "bypassPermissions"},
+                       {"permission_mode": "unrecognized"}, {"omit": ("permission_mode",)},
+                       {"session_id": ""}, {"omit": ("session_id",)}, {"agent_id": "subagent"}, {"agent_id": None}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.decision("fx land 5", **fields)["permissionDecision"], "ask")
+                self.assertFalse(self.note.exists())
+
+    def test_unwritable_note_still_asks(self):
+        """The guard still asks when the approval directory cannot be created."""
+        self.note.parent.parent.mkdir(parents=True)
+        self.note.parent.write_text("not a directory")
+        self.assertEqual(self.decision("fx land 5")["permissionDecision"], "ask")
+        self.assertFalse(self.note.exists())
+
+    def test_fx_variable_prompts(self):
+        """Bare or double-quoted FX variables, with or without braces, preserve the owner prompts."""
+        for fx in ("$FX", '${FX}', '"$FX"', '"${FX}"'):
+            for args in ("land 5", "settings set land.enabled true", "reply 5 T --ignore 'waived'"):
+                with self.subTest(fx=fx, args=args):
+                    self.assertEqual(self.decision(f"{fx} {args}")["permissionDecision"], "ask")
+                    self.assertFalse(self.note.exists())
+
+    def test_m5_monitor_tool_denies_push_and_never_writes_land_note(self):
+        """hooks.json matches Bash|Monitor; Monitor denies pushes and run-guard commands and never writes a land note."""
+        hooks = json.loads((HOOKS / "hooks.json").read_text())
+        entries = [e for e in hooks["hooks"]["PreToolUse"] if e.get("matcher") == "Bash|Monitor"]
+        self.assertEqual(len(entries), 1, hooks)
+        commands = [h["args"][0] for e in entries for h in e["hooks"]]
+        self.assertTrue(any(c.endswith("merge_guard.py") for c in commands), commands)
+        self.assertTrue(any(c.endswith("run_guard.py") for c in commands), commands)
+        # Denied push through Monitor
+        out = self.decision("git push origin main", tool_name="Monitor")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertFalse(self.note.exists())
+        # fx land through Monitor asks but NEVER writes a landing note
+        out = self.decision("fx land 5", tool_name="Monitor")
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertFalse(self.note.exists())
+        # run_guard through Monitor reads tool_input.command the same way and denies
+        payload = json.dumps(dict(cwd=str(self.fac), session_id="abc", permission_mode="default",
+                                  tool_name="Monitor", tool_input={"command": "pkill -f relay.mjs"}))
+        p = subprocess.run([sys.executable, str(HOOKS / "run_guard.py")], text=True, capture_output=True, input=payload)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 if __name__ == "__main__":

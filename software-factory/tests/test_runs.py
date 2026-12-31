@@ -32,6 +32,34 @@ __all__ = ["RunsBase", "RunTest", "WaitKillTest", "ProgressTest", "RunsRouteTest
            "PrintLimitIncompleteTest"]
 
 
+# `opencode models` as the real CLI prints it. FAKE_OPENCODE picks the version:
+# 2 (default; checked on 2.0.28 and 2.6.7) rejects a provider argument with
+# usage on stdout and exit 1; 1 (source of 1.17.13) filters by it; usage0 prints
+# that usage with exit 0; fail and empty list nothing.
+FAKE_OPENCODE = r"""#!/bin/sh
+[ "$1" = "models" ] || exit 0
+usage() {
+  printf 'DESCRIPTION\n  List all available models\n\nUSAGE\n  opencode models [flags]\n'
+  printf '\nERROR\n  Unexpected positional argument: "%s"\n' "$1" >&2
+}
+all='lmstudio/google/gemma-4-31b
+ollama/x
+ollama-cloud/glm-5.3-flash
+ollama-cloud/gpt-oss:120b'
+case "${FAKE_OPENCODE:-2}" in
+  fail) echo 'service did not start' >&2; exit 1;;
+  empty) exit 0;;
+  usage0) usage "$2"; exit 0;;
+  1) if [ -n "$2" ]; then
+       printf '%s\n' "$all" | grep "^$2/" && exit 0
+       echo "Error: Provider not found: $2" >&2; exit 1
+     fi;;
+  *) if [ -n "$2" ]; then usage "$2"; exit 1; fi;;
+esac
+printf '%s\n' "$all"
+"""
+
+
 class RunsBase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -42,18 +70,12 @@ class RunsBase(unittest.TestCase):
             p = os.path.join(self.bin, name)
             with open(p, "w", encoding="utf-8") as f:
                 if name == "opencode":
-                    f.write("#!/bin/sh\n"
-                            'if [ "$1" = "models" ]; then\n'
-                            '  case "$2" in\n'
-                            "    ollama|ollama-cloud) printf 'glm-5.3-flash\\n';;\n"
-                            "    *) exit 1;;\n"
-                            "  esac\n"
-                            "  exit 0\n"
-                            "fi\nexit 0\n")
+                    f.write(FAKE_OPENCODE)
                 else:
                     f.write("#!/bin/sh\nexit 0\n")
             os.chmod(p, 0o755)
         self.base_env = dict(os.environ)
+        self.base_env["XDG_CONFIG_HOME"] = os.path.join(self.dir, "xdg")
         self.base_env["PATH"] = self.bin + os.pathsep + self.base_env.get("PATH", "")
         # Hermetic pre-flight: the real ~/.codex/config.toml may point at a local
         # Ollama that is down in this sandbox; tests opt in via their own configs.
@@ -339,21 +361,51 @@ class RunTest(RunsBase):
         self.assertEqual(p2.returncode, 3, p2.stdout + p2.stderr)
         self.assertIn("is down: open Ollama", p2.stdout + p2.stderr)
 
-    def test_preflight_opencode_unknown_provider(self):
+    def opencode_run(self, model, version, ok=True):
         self.write("b.md", "# brief\n")
-        env = self.relay_env("busy")
-        p = self.fx("run", "a", "--via", "opencode", "--brief", "b.md", "--cd", ".",
-                    "--model", "wat/x", ok=None, env=env)
+        return self.fx("run", "a", "--via", "opencode", "--brief", "b.md", "--cd", ".",
+                       "--model", model, ok=ok,
+                       env=dict(self.relay_env("busy"), FAKE_OPENCODE=version))
+
+    def assert_opencode_refused(self, p, why):
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
-        self.assertIn("opencode provider wat is not configured"
-                      " (opencode models wat is empty)", p.stdout + p.stderr)
+        self.assertEqual((p.stdout + p.stderr).strip().splitlines(), [f"fx error: {why}"])
         self.assertFalse(os.path.exists(os.path.join(self.dir, ".factory", "runs", "a")))
 
-    def test_preflight_opencode_known_provider_without_config(self):
-        self.write("b.md", "# brief\n")
-        p = self.start("a", "busy", "--via", "opencode", "--brief", "b.md",
-                       "--cd", ".", "--model", "ollama/x")
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+    def test_preflight_opencode_listed_provider_starts_on_2x(self):
+        self.opencode_run("ollama-cloud/glm-5.3-flash", "2")
+
+    def test_preflight_opencode_listed_provider_starts_on_1x(self):
+        self.opencode_run("ollama-cloud/glm-5.3-flash", "1")
+
+    def test_preflight_opencode_unknown_provider(self):
+        # "ollama-clou" and "google" are only part of a listed line, not a provider.
+        for version in ("2", "1"):
+            for provider in ("wat", "ollama-clou", "google"):
+                with self.subTest(version=version, provider=provider):
+                    self.assert_opencode_refused(
+                        self.opencode_run(f"{provider}/x", version, ok=None),
+                        f"opencode provider {provider} is not configured"
+                        " (opencode models does not list it)")
+
+    def test_preflight_opencode_usage_text_is_not_a_model_list(self):
+        for provider in ("ollama-cloud", "DESCRIPTION", "opencode"):
+            with self.subTest(provider=provider):
+                self.assert_opencode_refused(
+                    self.opencode_run(f"{provider}/x", "usage0", ok=None),
+                    f"opencode provider {provider} is not configured"
+                    " (opencode models does not list it)")
+
+    def test_preflight_opencode_empty_list_refuses(self):
+        self.assert_opencode_refused(
+            self.opencode_run("ollama-cloud/x", "empty", ok=None),
+            "opencode provider ollama-cloud is not configured"
+            " (opencode models does not list it)")
+
+    def test_preflight_opencode_models_failure_is_not_a_missing_provider(self):
+        self.assert_opencode_refused(
+            self.opencode_run("ollama-cloud/x", "fail", ok=None),
+            "opencode models failed; is the opencode CLI working?")
 
     def test_preflight_opencode_models_timeout_skips_check(self):
         loader = importlib.machinery.SourceFileLoader("fxmod_task1", FX)
@@ -2360,6 +2412,7 @@ class ProgressTest(RunsBase):
 
     def test_brief_writes_outputs_json(self):
         state = os.path.join(self.dir, "gh.json")
+        self.write("gh.json", json.dumps({"diffs": {"7": "diff --git a/x b/x\n+1\n"}}))
         gh_env = {"FX_GH": os.path.join(ROOT, "tests", "fake_gh.py"),
                   "FAKE_GH_STATE": state}
         self.write("docs/plan.md", "### Task 1: wait progress\n\n- [ ] slice\n")

@@ -17,11 +17,45 @@ st.setdefault("next", 1); st.setdefault("deps", []); st.setdefault("subs", [])
 st.setdefault("reviews", []); st.setdefault("comments", []); st.setdefault("statuses", [])
 st.setdefault("threads", []); st.setdefault("merged", [])
 args = sys.argv[1:]
+include_headers = args[0] == "api" and "--include" in args
+if include_headers:
+    args.remove("--include")  # calls records the logical operation, independent of response formatting
+checkout_repo = st.get("checkout_repo", "acme/app")
+checkout_host = st.get("checkout_host", "github.com")
+explicit_repo = os.environ.get("GH_REPO") or ""
+view_target = next((a for a in args[2:] if re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+/[\w.-]+", a)), "") \
+    if args[:2] == ["repo", "view"] else ""
+named_repo = view_target if args[:2] == ["repo", "view"] else explicit_repo
+target = named_repo or checkout_repo
+# gh's default host: GH_HOST, else the only host it is signed in to, else github.com. `gh api` always uses it,
+# a bare OWNER/REPO too. Without a named repository, the other commands follow the checkout's remote.
+signed_in = st.get("signed_in") or sorted({a.get("host", checkout_host) for a in (st.get("accounts") or {}).values()}
+                                          or {checkout_host})
+default_host = os.environ.get("GH_HOST") or (signed_in[0] if len(signed_in) == 1 else "github.com")
+if args[0] == "auth":
+    host = args[args.index("--hostname") + 1] if "--hostname" in args else default_host
+elif args[0] == "api":
+    host = default_host
+elif target.count("/") == 2:
+    host = target.split("/")[0]
+else:
+    host = default_host if named_repo else os.environ.get("GH_HOST") or checkout_host
+target = "/".join(target.split("/")[-2:]).lower()
+repo_rows = {"acme/app": {"id": st.get("repo_id", 1), "full_name": "acme/app"}, **st.get("repo_rows", {})}
 stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
 st["calls"].append(args)
 
 
+def response_headers(status):
+    print(f"HTTP/2.0 {status}")
+    if st.get("retry_after") is not None and status == 403:
+        print(f"Retry-After: {st['retry_after']}")
+    print()
+
+
 def out(obj):
+    if include_headers:
+        response_headers(200)
     print(json.dumps(obj))
 
 
@@ -81,8 +115,10 @@ def rest_protection(r):
 
 def http_error(status, message):
     """gh's HTTP 4xx/5xx: JSON error body on stdout, `gh: <message> (HTTP n)` on stderr, exit 1."""
-    print(json.dumps({"message": message, "documentation_url": "https://docs.github.com/rest",
-                      "status": str(status)}))
+    if include_headers:
+        response_headers(status)
+    body = {"message": message, "documentation_url": "https://docs.github.com/rest", "status": str(status)}
+    print(json.dumps([body] if "--slurp" in args else body))
     sys.stderr.write(f"gh: {message} (HTTP {status})\n")
     save()
     sys.exit(1)
@@ -90,6 +126,108 @@ def http_error(status, message):
 
 def save():
     json.dump(st, open(STATE, "w"))
+
+
+def exported_token():
+    """gh takes an exported token by the kind of host alone: any *.ghe.com, any other server."""
+    keys = ("GH_TOKEN", "GITHUB_TOKEN") if host == "github.com" or host.endswith(".ghe.com") else (
+        "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+    return os.environ.get(keys[0]) or os.environ.get(keys[1])
+
+
+def account_for_call():
+    """Resolve test credentials as gh does and record the login alongside each call."""
+    accounts = st.get("accounts")
+    if args[:2] == ["auth", "token"] and "--user" not in args and exported_token():
+        save()
+        print(exported_token())
+        sys.exit(0)
+    if args[:2] == ["auth", "token"] and "--user" not in args and accounts is None:
+        save()
+        print("fake-token") if host in signed_in else sys.exit(f"no oauth token found for {host}")
+        sys.exit(0)
+    if accounts is None:
+        return None
+    active = st.get("active")
+    hosted = {name: a for name, a in accounts.items() if a.get("host", checkout_host) == host}
+    if active not in hosted:
+        active = next(iter(hosted), None)
+    if args[:2] == ["auth", "token"]:
+        login = args[args.index("--user") + 1] if "--user" in args else active
+        if "--user" in args and st.get("no_token_user"):
+            save()
+            sys.exit("unknown flag: --user")
+        token = hosted.get(login, {}).get("token")
+        save()
+        if not token:
+            sys.exit(f"no oauth token found for {host} account {login}")
+        print(token)
+        sys.exit(0)
+    if args[:2] == ["auth", "git-credential"]:
+        if args[2:3] == ["get"]:
+            fields = dict(line.split("=", 1) for line in stdin.splitlines() if "=" in line)
+            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            login = None
+            if token:
+                login = next((name for name, a in accounts.items() if a["token"] == token), "x-access-token")
+            elif active and active in accounts:
+                token = accounts[active].get("token")
+                login = active
+            st.setdefault("call_accounts", []).append([args, login])
+            st.setdefault("credentials", []).append([fields.get("host"), login])
+            save()
+            if not token:
+                sys.exit(1)
+            if "protocol" in fields:
+                print(f"protocol={fields['protocol']}")
+            if "host" in fields:
+                print(f"host={fields['host']}")
+            print(f"username={login or 'x-access-token'}")
+            print(f"password={token}")
+            sys.exit(0)
+        save()
+        sys.exit(0)
+    if args[:2] == ["auth", "status"] and "--json" in args:
+        out({"hosts": {host: [{"login": name, "active": name == active, "state": "success"}
+                             for name in hosted]}})
+        save()
+        sys.exit(0)
+    token = exported_token()
+    login = next((name for name, a in accounts.items() if a["token"] == token), None) if token else active
+    st.setdefault("call_accounts", []).append([args, login])
+    if login and login not in hosted:  # a token means nothing to another host
+        http_error(401, "Bad credentials")
+    return dict(accounts.get(login, {}), login=login)
+
+
+def check_repo_access(account):
+    if account is None:
+        return
+    cmd = args[:2]
+    query = next((a for a in args if a.startswith("query=")), "")
+    targets_repo = (args[0] in ("repo", "issue", "pr", "label")
+                    or (args[0] == "api" and args[1].startswith("repos/"))
+                    or "repository(" in query)
+    if not targets_repo:
+        return
+    view_error = st.get("repo_view_errors", {}).get(account["login"])
+    if cmd == ["repo", "view"] and view_error:
+        save()
+        sys.exit(f"GraphQL: {view_error} (repository)")
+    status, message = st.get("repo_errors", {}).get(account["login"], (0, ""))
+    if status:
+        http_error(status, message)
+    requested = "/".join(args[1].split("/")[1:3]) if cmd[0] == "api" and args[1].startswith("repos/") else target
+    full = repo_rows.get(requested.lower(), {}).get("full_name", requested)
+    if full.lower() not in account.get("repos", []):
+        status = st.get("repo_denied_status", 404)
+        if cmd == ["repo", "view"] and status == 403:
+            save()
+            sys.exit("GraphQL: Resource not accessible by personal access token (repository)")
+        if cmd == ["repo", "view"] and st.get("repo_graphql_error"):
+            save()
+            sys.exit(f"GraphQL: Could not resolve to a Repository with the name '{requested}'. (repository)")
+        http_error(status, "Not Found" if status == 404 else "Forbidden")
 
 
 def cur_head(advance=False):
@@ -139,13 +277,47 @@ def new_issue(title, body, labels):
     return st["issues"][str(n)]
 
 
+if args[:2] == ["repo", "view"] and st.get("repo_view_hang"):
+    time.sleep(30)
+if args[0] != "auth":
+    st.setdefault("call_hosts", []).append([args, host])
+    if args[0] != "api" and not named_repo and host != checkout_host:
+        save()
+        sys.exit("none of the git remotes configured for this repository correspond to the GH_HOST environment "
+                 "variable. Try adding a matching remote or unsetting the variable")
+    if args[0] != "api" and not named_repo and not os.environ.get("GH_HOST") \
+            and checkout_host not in ("github.com", *signed_in):  # an exported token makes no host known
+        save()
+        sys.exit("none of the git remotes configured for this repository point to a known GitHub host. "
+                 "To tell gh about a new GitHub host, please use `gh auth login`")
+account = account_for_call()
+if args[0] != "auth" and host != checkout_host:  # the repository exists only on the checkout's host
+    http_error(404, "Not Found")
+if args[0] in ("pr", "issue") and st.get("cli_error"):  # these go through GraphQL and show no headers
+    save()
+    sys.exit("GraphQL: " + st["cli_error"])
+check_repo_access(account)
 rc = 0
-if args[:2] == ["pr", "view"] and int(args[2]) in st.get("pr_view_fail", []):
+if args[:2] == ["pr", "view"] and (int(args[2]) in st.get("pr_view_fail", [])
+                                   or st.get("state_read_fail") and args[-1] == "state"):
     http_error(502, "Bad Gateway")
+elif args[:2] == ["auth", "git-credential"]:
+    if args[2:3] == ["get"]:
+        fields = dict(line.split("=", 1) for line in stdin.splitlines() if "=" in line)
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if not token:
+            rc = 1
+        else:
+            if "protocol" in fields:
+                print(f"protocol={fields['protocol']}")
+            if "host" in fields:
+                print(f"host={fields['host']}")
+            print("username=x-access-token")
+            print(f"password={token}")
 elif args[:2] == ["repo", "view"]:
-    out({"nameWithOwner": "acme/app",
-         "defaultBranchRef": {"name": st.get("default_branch", "main")},
-         "url": "https://github.com/acme/app"})
+    full = repo_rows.get(target, {}).get("full_name", target)
+    out({"nameWithOwner": full, "defaultBranchRef": {"name": st.get("default_branch", "main")},
+         "url": f"https://{host}/{full}"})
 elif args[:2] == ["label", "create"]:
     if st.get("label_hang"):
         time.sleep(30)  # a stuck network call: fx must time it out, not wait
@@ -167,11 +339,21 @@ elif args[:2] == ["pr", "list"]:
     # --label is not applied: gh sends a label filter through search, which lags a just-opened PR.
     if st.get("pr_list_fail"):
         http_error(502, "Bad Gateway")
-    if "--head" in args:
-        head = args[args.index("--head") + 1].split(":")[-1]
+    if "--state" in args and args[args.index("--state") + 1] == "all" and "--head" in args:
+        head = args[args.index("--head") + 1]
+        out([row for row in st.get("pr_history", []) if row["headRefName"] == head]
+            + [{"number": int(n), "url": f"https://github.com/acme/app/pull/{n}", "state": "OPEN",
+                "headRefName": b, "isCrossRepository": False,
+                "baseRefName": st.get("base_branch", st.get("default_branch", "main"))}
+               for n, b in st.get("pr_heads", {}).items() if b == head
+               and all(str(row["number"]) != n for row in st.get("pr_history", []))])
+    elif "--head" in args:
+        head = args[args.index("--head") + 1]
         heads = st.get("pr_heads", {})
-        out([{"number": int(n), "url": f"https://github.com/acme/app/pull/{n}"}
-             for n, b in heads.items() if b == head])
+        out([row for row in st.get("pr_history", []) if row["headRefName"] == head and row["state"] == "OPEN"]
+            + [{"number": int(n), "url": f"https://github.com/acme/app/pull/{n}",
+                "isCrossRepository": False, "baseRefName": st.get("base_branch", "main")}
+               for n, b in heads.items() if b == head])
     else:
         labels = st.get("open_pr_labels") or {}
         rows = []
@@ -180,7 +362,17 @@ elif args[:2] == ["pr", "list"]:
             rows.append({"number": n, "labels": [{"name": name} for name in names]})
         out(rows)
 elif args[:2] == ["pr", "create"]:
-    if st.get("pr_create_exists"):
+    error = st.get("pr_create_error")
+    if st.get("no_drafts") and "--draft" in args:
+        error = "Draft pull requests are not supported in this repository."
+    if error:
+        sys.stderr.write(error + "\n")
+        save()
+        sys.exit(1)
+    head = args[args.index("--head") + 1] if "--head" in args else None
+    history = st.get("pr_history", [])
+    if st.get("pr_create_exists") or any(row["headRefName"] == head and not row["isCrossRepository"]
+                                         and row["state"] == "OPEN" for row in history):
         import subprocess as _sp
         _head = _sp.run(["git", "branch", "--show-current"], capture_output=True,
                         text=True).stdout.strip() or "feat"
@@ -188,6 +380,12 @@ elif args[:2] == ["pr", "create"]:
         save()
         sys.exit(1)
     st["pr_body"] = stdin; st["pr_title"] = args[args.index("--title") + 1]
+    if head:
+        st.setdefault("pr_history", []).append(dict(headRefName=head, state="OPEN", isCrossRepository=False,
+                                                    baseRefName=args[args.index("--base") + 1], number=77,
+                                                    url="https://github.com/acme/app/pull/77"))
+    if "--draft" in args or "draft" in st:
+        st["draft"] = "--draft" in args
     print("https://github.com/acme/app/pull/77")
 elif args[:2] == ["pr", "edit"]:
     n = str(args[2])
@@ -200,7 +398,7 @@ elif args[:2] == ["pr", "edit"]:
     print(f"https://github.com/acme/app/pull/{n}")
 elif args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1]
-    if "headRefName" in fields:
+    if fields == "headRefName" and "--jq" in args:
         n = str(args[2])
         known = (set(map(str, st.get("pr_numbers", []))) | set(map(str, st.get("open_prs", [])))
                  | set(st.get("diffs", {}).keys()))
@@ -212,9 +410,13 @@ elif args[:2] == ["pr", "view"]:
     elif "closingIssuesReferences" in fields and st.get("closing_fail"):
         http_error(502, "Bad Gateway")
     elif "closingIssuesReferences" in fields:
-        out({"closingIssuesReferences": [{"number": n, "url": f"https://github.com/acme/app/issues/{n}"}
-                                         for n in st.get("closing", [])]
-             + [{"number": n, "url": f"https://github.com/other/lib/issues/{n}"} for n in st.get("foreign_closing", [])]})
+        default = st.get("default_branch", "main")
+        base = st.get("base_branch", default)
+        links = st.get("closing", []) if base == default else st.get("manual_closing", [])
+        out({"closingIssuesReferences": [{"number": n, "url": f"https://{host}/{target}/issues/{n}"} for n in links]
+             + [{"number": n, "url": f"https://github.com/other/lib/issues/{n}"} for n in st.get("foreign_closing", [])],
+             **({"baseRefName": base} if "baseRefName" in fields else {}),
+             **({"body": st.get("pr_body", "")} if "body" in fields else {})})
     elif "commits" in fields:
         out({"commits": st.get("commits", [{"oid": "abc1234def5678", "messageHeadline": "feat"},
                                          {"oid": "fff0000aaa1111", "messageHeadline": "fix"}])})
@@ -224,13 +426,23 @@ elif args[:2] == ["pr", "view"]:
             merg, st["mergeable_seq"] = mseq[0], mseq[1:] or [mseq[-1]]
         else:
             merg = st.get("mergeable", "MERGEABLE")
-        info = {"headRefOid": cur_head(advance="headRefOid" in fields), "isDraft": False, "state": "OPEN",
+        n = str(args[2])
+        info = {"headRefOid": cur_head(advance="headRefOid" in fields), "isDraft": st.get("draft", False),
+                "state": st.get("pr_state", "OPEN"),
                 "mergeable": merg,
+                "headRefName": (st.get("pr_heads", {}) or {}).get(n, "feat/19-supervised-runs"),
+                "url": f"https://github.com/acme/app/pull/{n}",
+                "title": st.get("pr_title", f"PR #{n}"),
                 "body": st.get("pr_body", "")}
+        if st.get("queued") and st.get("queue_state_reads") is not None:
+            st["queue_state_reads"] -= 1
+            if st["queue_state_reads"] <= 0:
+                st["merged"].append(n)
+                st.pop("queued")
         if st["merged"]:
             info["state"] = "MERGED"
         if not st.get("omit_base"):  # baseRefName is omitted here on purpose only in fallback tests
-            info["baseRefName"] = "main"
+            info["baseRefName"] = st.get("base_branch", st.get("default_branch", "main"))
         out(info)
 elif args[:2] == ["pr", "diff"]:
     n = str(args[2]) if len(args) > 2 else ""
@@ -238,30 +450,70 @@ elif args[:2] == ["pr", "diff"]:
     if d is None:
         sys.stderr.write("no pull requests found\n"); rc = 1
     else:
-        sys.stdout.write(d if d.endswith("\n") else d + "\n")
+        raw = raw_bytes(d)
+        limit = "files (300)" if len(st.get("files", [])) > 300 else (
+            "lines (20000)" if raw.count(b"\n") > 20000 else None)
+        escape_flag = "--allow-escape-sequences" in args
+        if limit:
+            sys.stderr.write("could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of "
+                             f"{limit} (https://api.github.com/repos/{target}/pulls/{n})\n")
+            rc = 1
+        elif escape_flag and st.get("old_gh_diff"):
+            sys.stderr.write("unknown flag: --allow-escape-sequences\n")
+            rc = 1
+        elif b"\x1b" in raw and not (st.get("old_gh_diff") or escape_flag):
+            sys.stderr.write("the diff contains terminal escape sequences; "
+                             "pass --allow-escape-sequences to output it anyway\n")
+            rc = 1
+        else:
+            sys.stdout.buffer.write(raw if raw.endswith(b"\n") else raw + b"\n")
+            sys.stdout.buffer.flush()
 elif args[:2] == ["pr", "checks"]:
     if st.get("checks_fail"):  # API/auth/rate-limit: gh exits 1 with EMPTY stdout
         sys.stderr.write("gh: API rate limit exceeded (HTTP 403)\n")
         save()
         sys.exit(1)
-    if st.get("no_ci"):  # no checks configured on the branch: gh exits 1 with EMPTY stdout and says so
+    checks = st.get("checks")
+    if checks is None:
+        runs = st.get("workflow_runs", [])
+        checks = [] if runs and all(r.get("conclusion") in ("action_required", "startup_failure")
+                                    for r in runs) else [{"name": "ci", "bucket": "pass"}]
+    if st.get("no_ci") or checks == []:  # no check contexts, even when a workflow run exists
         sys.stderr.write("no checks reported on the 'feat' branch\n")
         save()
         sys.exit(1)
-    out(checks := st.get("checks", [{"name": "ci", "bucket": "pass"}]))
-    # gh pr checks exit codes: 1 when a check failed, 8 when pending — the JSON still comes out
-    if any(c.get("bucket") in ("fail", "cancel") for c in checks):
+    newest = {}
+    for check in sorted(checks, key=lambda c: c.get("startedAt") or "", reverse=True):
+        key = ("status", check["context"]) if check.get("context") else (
+            "check", check["name"], check.get("workflow") or "", check.get("event") or "")
+        newest.setdefault(key, check)
+    checks = list(newest.values())
+    if "--json" in args:
+        fields = args[args.index("--json") + 1].split(",")
+        out([{k: c[k] for k in fields if k in c} for c in checks])
+        rc = st.get("legacy_checks_exit", 0)
+    elif any(c.get("bucket") in ("fail", "cancel") for c in checks):
         rc = 1
     elif any(c.get("bucket") == "pending" for c in checks):
         rc = 8
+elif args[:2] == ["pr", "ready"]:
+    undo = "--undo" in args
+    if st.get("draft") and not undo:
+        st.setdefault("ready_events", []).append(
+            {"__typename": "ReadyForReviewEvent", "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    st["draft"] = undo
 elif args[:2] == ["pr", "merge"] and "--match-head-commit" in args and \
         args[args.index("--match-head-commit") + 1] != cur_head():
     sys.stderr.write("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)\n"); rc = 1
+elif args[:2] == ["pr", "merge"] and st.get("merge_queue"):
+    st["queued"] = args[2]
+    print("will be added to the merge queue when ready")
 elif args[:2] == ["pr", "merge"]:
     st["merged"].append(args[2])
     if st.get("merge_local_fail"):
         sys.stderr.write("failed to delete local branch\n"); rc = 1
-    for n in st.get("closes_on_merge", []):
+    default = st.get("default_branch", "main")
+    for n in st.get("closes_on_merge", []) if st.get("base_branch", default) == default else []:
         st["issues"][str(n)]["state"] = "CLOSED"
 elif args[:2] == ["project", "item-add"]:
     pass
@@ -276,8 +528,14 @@ elif args[0] == "api" and args[1] == "graphql":
             http_error(401, "Bad credentials")
     if st.get("gql_fail_first", 0) > st.get("gql_failed", 0):
         st["gql_failed"] = st.get("gql_failed", 0) + 1
-        http_error(403, "API rate limit exceeded")
+        http_error(403, st.get("gql_rate_message", "You have exceeded a secondary rate limit."))
     q = next(a for a in args if a.startswith("query="))
+    if "READY_FOR_REVIEW_EVENT" in q:
+        nodes = st.get("ready_events", [])
+        if isinstance(nodes, list):
+            nodes = nodes[-1:]
+        out({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": nodes}}}}})
+        save(); sys.exit(0)
     if "updateBranchProtectionRule(" in q:
         if st.get("rule_update_error"):
             out({"data": {"updateBranchProtectionRule": None}, "errors": [{"type": "FORBIDDEN",
@@ -306,7 +564,7 @@ elif args[0] == "api" and args[1] == "graphql":
     if "node(id:" in q and "... on PullRequestReview" not in q:
         if st.get("node_error"):
             http_error(403, "API rate limit exceeded")
-        elif st.get("project_hidden"):
+        elif st.get("project_hidden") or (account is not None and "PVT_1" not in account.get("boards", [])):
             out({"data": {"node": None}, "errors": [{"type": "NOT_FOUND",
                  "message": "Could not resolve to a node with the global id of 'PVT_1'"}]})
             rc = 1
@@ -351,7 +609,11 @@ elif args[0] == "api" and args[1] == "graphql":
     elif "projectV2(number" in q:
         kind = "organization" if "organization(" in q else "user"
         if kind != st.get("owner_kind", "organization"):
-            out({"errors": [{"message": "Could not resolve to an Organization"}]})
+            out({"data": {kind: None}, "errors": [
+                {"type": "NOT_FOUND", "message": f"Could not resolve to {kind}"}]})
+            rc = 1
+        elif account is not None and "PVT_1" not in account.get("boards", []):
+            out({"data": {kind: {"projectV2": None}}})
         else:
             out({"data": {kind: {"projectV2": {"id": "PVT_1", "title": "Factory board",
                 "items": {"totalCount": st.get("project_items", 0)}, "fields": {"nodes": [
@@ -408,6 +670,8 @@ elif args[0] == "api" and args[1] == "graphql":
         for thread in threads:
             thread["comments"]["nodes"] = thread["comments"]["nodes"][:50]
             for comment in thread["comments"]["nodes"]:
+                if "authorAssociation" in q:
+                    comment.setdefault("authorAssociation", "COLLABORATOR")
                 comment["viewerDidAuthor"] = (comment.get("author") or {}).get("login") == st.get("me", "factory-bot")
         out({"data": {"repository": {"pullRequest": {"reviewThreads": {
             "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": threads}}}}})
@@ -448,7 +712,15 @@ elif args[0] == "api":
         if st.get("user_fail"):
             http_error(401, "Bad credentials")
         else:
-            out({"login": st.get("me", "factory-bot")})
+            out({"login": account["login"] if account is not None else st.get("me", "factory-bot")})
+    elif path == "rate_limit":
+        out({"resources": {"core": {"remaining": 0, "reset": st.get("limit_reset", 1800000000)},
+                           "graphql": {"remaining": 0, "reset": st.get("limit_reset", 1800000000)}}})
+    elif path.startswith("repos/") and path.count("/") == 2 and method == "GET":
+        entry = repo_rows.get(path[6:].lower())
+        if entry is None:
+            http_error(404, "Not Found")
+        out(entry)
     elif path == "repos/acme/app/issues" and method == "POST":
         out(new_issue(body["title"], body["body"], body.get("labels")))
     elif re.fullmatch(r"repos/acme/app/issues/\d+", path) and method in ("GET", "PATCH"):
@@ -465,7 +737,9 @@ elif args[0] == "api":
             i = st["issues"][n]
             out(dict(i, labels=[{"name": l} for l in i["labels"]]))
         elif body.get("state") == "closed" and int(n) in st.get("close_fail", []):
-            http_error(403, "Forbidden")
+            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            message = "Forbidden " + token if st.get("echo_token_on_close") and token else "Forbidden"
+            http_error(403, message)
         else:
             i = st["issues"][n]; i.update(body); out(i)
     elif re.fullmatch(r"repos/acme/app/issues/\d+/labels/[\w-]+", path) and method == "DELETE":
@@ -507,6 +781,21 @@ elif args[0] == "api":
         else:
             st["subs"] = [s for s in st["subs"] if s[1] != link[1]]  # replace_parent moves the link
             st["subs"].append(link); out({"ok": 1})
+    elif re.fullmatch(r"repos/acme/app/rules/branches/[^/]+", path) and method == "GET":
+        if st.get("branch_rules_raw_error"):
+            body, stderr_msg = st["branch_rules_raw_error"]
+            print(json.dumps(body))
+            if stderr_msg:
+                sys.stderr.write(stderr_msg + "\n")
+            save()
+            sys.exit(1)
+        elif st.get("branch_rules_error"):
+            http_error(*st["branch_rules_error"])
+        elif st.get("free_private"):
+            http_error(403, "Upgrade to GitHub Pro or make this repository public to enable this feature.")
+        else:
+            pages = st.get("branch_rules_pages", [[]])
+            out(pages if "--paginate" in args and "--slurp" in args else pages[0])
     elif "/branches/" in path and path.endswith("/protection"):
         if st.get("free_private"):
             http_error(403, "Upgrade to GitHub Pro or make this repository public to enable this feature.")
@@ -532,10 +821,23 @@ elif args[0] == "api":
             out([c["context"] for c in st["rule"]["requiredStatusChecks"]])
     elif path == "repos/acme/app" and method == "PATCH":
         out({})
+    elif re.match(r"repos/acme/app/actions/runs\?", path):
+        page = int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1])
+        if st.get("runs_fail_page") == page:
+            http_error(502, "Bad Gateway")
+        sha = (re.search(r"[?&]head_sha=([^&]+)", path) or [0, ""])[1]
+        runs = [r for r in st.get("workflow_runs", []) if not sha or r.get("head_sha", sha) == sha]
+        out(st.get("runs_pages", {}).get(str(page), {"total_count": len(runs), "workflow_runs": page_of(runs, path)}))
+    elif re.search(r"/commits/[^/]+/check-runs\?", path):
+        page = int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1])
+        if st.get("check_runs_fail_page") == page:
+            http_error(502, "Bad Gateway")
+        checks = st.get("check_runs", [])
+        out({"total_count": len(checks), "check_runs": page_of(checks, path)})
     elif re.search(r"pulls/\d+/commits", path):
         cs = st.get("commits", [{"oid": "abc1234def5678", "messageHeadline": "feat"},
                                 {"oid": "fff0000aaa1111", "messageHeadline": "fix"}])
-        if st.get("commits_fail"):
+        if st.get("commits_fail") or st.get("commits_fail_page") == int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1]):
             http_error(502, "Bad Gateway")
         else:  # GitHub lists at most 250 commits for a PR; pages honour per_page (like any REST list)
             out([{"sha": c["oid"], "commit": {"message": c["messageHeadline"] + "\n\nbody"},
@@ -590,13 +892,15 @@ elif args[0] == "api":
     elif re.search(r"pulls/\d+/reviews", path):
         if st.get("reviews_list_fail_page") == int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1]):
             http_error(502, "Bad Gateway")
-        reviews = [dict(r, node_id=r.get("node_id", f"PRR_{r.get('id')}")) for r in page_of(st["reviews"], path)]
+        reviews = [dict(r, node_id=r.get("node_id", f"PRR_{r.get('id')}"),
+                        author_association=r.get("author_association", "COLLABORATOR"))
+                   for r in page_of(st["reviews"], path)]
         if st.get("reviews_omit_node_id"):
             for review in reviews:
                 review.pop("node_id", None)
         out(reviews)
     elif re.search(r"pulls/\d+/comments", path) and method == "POST":
-        if st.get("thread_post_fail"):  # GitHub refuses a file-level comment (422 bad path, 403 limit, …)
+        if st.get("thread_post_fail") and body.get("subject_type") == "file":
             f_ = st["thread_post_fail"]
             http_error(f_[0], f_[1]) if isinstance(f_, (list, tuple)) else http_error(f_, "Validation Failed")
         st["comments"].append(body)
@@ -644,9 +948,9 @@ elif args[0] == "api":
             out({"statuses": page_of(sts, path, default_pp=pp if 0 < pp <= 100 else 100),
                  "total_count": len(sts)})
     elif re.search(r"issues/\d+/comments", path) and method == "POST":
-        if st.get("comment_post_fail"):
-            http_error(502, "Bad Gateway")
         n = re.search(r"issues/(\d+)/comments", path).group(1)
+        if st.get("comment_post_fail") or int(n) in st.get("comment_fail_issues", []):
+            http_error(502, "Bad Gateway")
         cid = 500 + len(st.setdefault("issue_comments", []))
         st["issue_comments"].append({"id": cid, "issue": n, "body": body["body"],
                                      "author_association": "COLLABORATOR",  # fx posts as the authenticated user

@@ -95,7 +95,7 @@ Turns superpowers into a GitHub-driven software factory: specs and tasks live as
 
 - **Every delegated run is supervised:** `fx brief` → `fx run` → one background `fx wait`; stop runs only with `fx kill`; `fx wait` wakes you at 30 min (exit 7 check-in). On exit 7 or 8, read every digest line fx printed (siblings may have ended stalled/timeout/limit/incomplete/NOT killed) and rerun `fx wait` once with all names still running. Never read `events.jsonl` or `result.json` directly — `fx wait`/`fx runs` print what you need.
 - **Fleet lanes:** `fx route --fleet --for build|review|qa [--not VIA[:MODEL]]` picks the first eligible lane; a run that stalls (exit 3), times out (exit 4) or hits its usage limit (exit 5) → `fx route --fallback <via> …` for the next lane. A run that ends `incomplete` (exit 9, missing or stale briefed output) is partial work: read the final message, review the tree, then run one continuation on the same tree (a new brief needs `--output <report path>`, or fx can't check the report).
-- **Run guard hook:** in factory repos, a second PreToolUse Bash hook blocks raw `pkill`/`killall`, hand wait loops on `result.json`/`.exited`, direct `relay.mjs` starts and `events.jsonl` dumps — the deny reason names the `fx` replacement; a `# fx:allow-raw` comment lets a command through (logged).
+- **Run guard hook:** in factory repos, a second PreToolUse Bash/Monitor hook blocks raw `pkill`/`killall`, hand wait loops on `result.json`/`.exited`, direct `relay.mjs` starts and `events.jsonl` dumps — the deny reason names the `fx` replacement; a `# fx:allow-raw` comment lets a command through (logged).
 
 | Command | What it does |
 |---|---|
@@ -187,7 +187,11 @@ Turns superpowers into a GitHub-driven software factory: specs and tasks live as
 - **Pushes:** the guard works out where a push would land, from the command and your local git settings. A bare `git push` (or `git push origin HEAD`) is blocked when it would land on the default branch and passes on a feature branch, also after a `git switch` in the same command. If that switch might not run (`[ … ] && git switch -c fix; git push`, or after a test that can fail), the push is blocked too: join the steps with `&&`, or name the branch (`git push -u origin fix`). When the branch can't be worked out (`git switch -`, `cd $DIR`), it is blocked and the message says to name the branch. `--all`, `--mirror` and the REST `repos/…/merges` call are always blocked.
 - **Known limits:** the guard reads the command's text, so it does not see a branch name held in a variable (`git push origin $B`) or piped in through `xargs`, a git alias, a push inside a script file or in text piped into a shell, or other GitHub API writes to the default branch (such as moving the ref). Branch protection covers those. `pkill` in a session that has nothing to do with a factory repo is allowed, even though it could stop a factory run elsewhere.
 - **Pending review recovery:** `fx reply` and `fx review-post` submit the authenticated account's pending review as `COMMENT` only when every draft comment matches an fx fix or owner-waiver reply (empty drafts are allowed). Recovery preserves the review body and prints the review id and hidden reply count. A draft containing other comments stops the command without writes and names the review and PR; submit or discard that draft manually before retrying. Other accounts' reviews are left alone. `reply` recovers before posting and again before resolving; a retry skips an identical published reply from that account. `review-post` recovers before deduplicating findings. Both commands attempt recovery once after a failed write and retain the write error with rerun guidance; `reply` also reports how many replies are visible. Recovery fails closed on unreadable review or comment lists, unknown ownership, or failed submission: no new reply, review, or thread resolution follows. After a GitHub 5xx, follow the error's guidance and rerun the same command.
-- **The gate:** a fresh factory review (commits after it must be cited fixes), zero open threads, QA passed on the latest commit, green checks, not a draft, no conflicts. Docs-only PRs skip review and QA.
+- **The gate** requires a fresh factory review (commits after it must be cited fixes), zero open threads, QA passed on the latest commit, green checks, a PR marked ready, and no conflicts. Docs-only PRs skip review and QA.
+- **Docs-only PRs:** `docs/**` (in any letter case) always counts; `docs.paths` adds prose files (`.md`, `.markdown`, `.rst`, `.adoc`) outside `docs/` unless they match `docs.never` (built-in agent, workflow, factory and case files, plus any project or global additions) or the PR hits `.factory/risk.json`. For renames, the old name must count as docs too.
+- **Land without a PR.** With `land.enabled` on, `fx land N --check` previews an eligible docs or quick task. `fx land N` requires your approval each time and refuses when default-branch protection blocks direct pushes.
+- **One PR per wave or plan.** Set `delivery.mode` to `wave` or `plan`, or pass `--mode` to build for one run. Each task passes local review and QA before it joins the combined PR.
+- **Drafts until QA passes.** Turn on `ci.draft_until_qa_pass` to open draft PRs by default. Use `fx pr --draft` or `fx pr --ready` to override the setting for one PR. When `fx next` says `ready-pr`, run `fx ready-pr <PR>` and check again in about two minutes. With the setting on, the gate waits 90 seconds after the PR leaves draft. Each PR-triggered Actions workflow with a skipped check needs a run created at or after the ready event and completed with `success`, `skipped`, or `neutral`. If a workflow has no new run after ten minutes, the gate asks you to add `ready_for_review` to its triggers or push a commit. If CI fails after you mark the PR ready, run `fx ready-pr <PR> --undo` before pushing the fix.
 
 *GitHub Free can't protect private repos; setup tells you. The Claude-side hook still works.*
 
@@ -200,6 +204,44 @@ Turns superpowers into a GitHub-driven software factory: specs and tasks live as
 - **Cheapest capable model per job,** escalating only on a detectable failure.
 - **Files, not pastes:** diffs, findings, QA results and reports move as files; subagents get issue numbers and paths.
 - **No redundant board writes:** cards already in the right lane are skipped (one query reads them all).
+
+---
+
+## ⚙️ Settings
+
+- **Nothing changes until you turn it on.** The built-in values keep one PR per task, no drafts and no landing without a PR.
+- **Two levels:** `~/.config/software-factory/preferences.json` for all your projects, `.factory/config.json` for one. The project wins; the `docs.never` lists add up.
+- **Setup suggests, you pick:** `/software-factory:setup` runs `fx settings suggest`, asks you, then writes the values.
+- **A PR can't loosen its own gate:** project settings count once they are merged on the default branch. Only `github.user` is read from your main checkout.
+
+| Key | Built-in | What it does |
+|---|---|---|
+| `ci.draft_until_qa_pass` | `false` | `fx pr` opens a draft; the expensive CI runs once, after review and QA |
+| `delivery.mode` | `"per_task"` | `"wave"` or `"plan"`: one PR per wave or per plan |
+| `docs.paths` | `["docs/**"]` | Files that count as docs. Outside `docs/`, only prose files |
+| `docs.never` | agent, workflow, factory and case files | Files that never count as docs. You can add to the list, not shorten it |
+| `land.enabled` | `false` | Allows `fx land`: a docs or quick change without a PR, with your yes each time |
+| `qa.host_only_checks` | `[]` | Checks a sandbox can't run: `{"name", "run", "why", "paths"?}`. The orchestrator runs them |
+| `github.user` | none | The signed-in `gh` account that fx uses for this project |
+
+*Changing a `docs.*`, `land.*` or `qa.host_only_checks` value always asks you first.*
+
+| Command | What it does |
+|---|---|
+| `fx settings` | Every value and where it comes from |
+| `fx settings suggest` | Reads the repo and names settings that fit, each with its reason |
+| `fx settings set <key> <json value> [--global]` | Checks and writes one value |
+| `fx ready-pr <PR> [--undo]` | Marks a draft ready once review and QA are clear, or turns it back |
+| `fx snapshot <PR> \| --task N --for review\|qa --dir D` | Saves all a sandboxed agent needs, so it never calls GitHub |
+| `fx local-check N --review F --qa F` | Records a review and QA of a task's branch before there is a PR |
+| `fx ready --mode wave\|plan` | The next tasks, with the branch they join |
+| `fx land N [--check] [--skip-ci]` | Puts a docs or quick change on the default branch without a PR |
+
+*To save the most minutes, turn on drafts, add a draft condition and `ready_for_review` to your heavy workflows (`fx settings suggest` names them), and use `wave` for plans with many small tasks.*
+
+- **CI counts only when it really ran:** the gate reads the workflow runs of the PR's last commit, not just its check list. A run that failed before its first job blocks, a run still going waits, and a run that needs an approval says so.
+- **Which GitHub account:** `GH_TOKEN` if it is set, then `github.user`, then the active `gh` account. When the active account can't see the repo, fx tries the board's owner and the repo's owner, if they are signed in here. The token goes only to `gh` and to fx's own `git` calls for the same host, never to a delegated run.
+- **Which GitHub host:** a three-part `GH_REPO`, then `GH_HOST`, then the git remote. An ssh alias counts as the host it stands for (`ssh -G`). When the remotes are on different hosts, only github.com and the hosts `gh` is signed in to count; an exported token alone is not enough. On another host than github.com where `gh` is signed in, fx sets `GH_HOST` for its `gh` calls, so all of them go to the same server. With only an exported token for such a host, set `GH_HOST` yourself.
 
 ---
 
@@ -232,6 +274,8 @@ Run any stage as `/software-factory:<stage>` (or plain `/software-factory <stage
 | `review <pr#>` | Debate review: independent reviewers, an Opus judge, findings posted as resolvable threads | `fx review-post` |
 | `qa <pr#>` | Automated QA by independent agents: acceptance, end-to-end, Arabic/English visual, payment, device | `fx qa-post` |
 | `address <pr#>` | Fix open review and QA threads, reply with the commit, resolve; escalate disagreements to the owner | `fx threads`, `fx reply` |
+
+- Before opening a PR, use `fx snapshot --task N` or `fx brief N --role review|qa --local` for the task diff and context, then `fx local-check N --review F --qa F` to verify the checked-out commit.
 
 ### 🚦 Ship and observe
 
@@ -287,7 +331,7 @@ The same stages run from tools other than Claude Code via one installer:
 
 - `scripts/fx` — the GitHub CLI (stdlib Python + `gh`); `fx --help` lists commands
 - `scripts/install_agents.py` — installs portable skills for other tools (see "Other tools")
-- `hooks/` — two PreToolUse Bash hooks (installed with the plugin): merge guard + run guard; `factory_scope.py` tells both which repos to act in
+- `hooks/` — two PreToolUse Bash/Monitor hooks (installed with the plugin): merge guard + run guard; `factory_scope.py` tells both which repos to act in
 - `skills/` — `factory` router + 13 stage skills + `version` (15 skills)
 - `agents/` — implementer, reviewer, judge, qa, qa-device, case-writer. Each has a short `tools:` list, so it does not load the connectors and skills of the session that starts it; only `qa-device` has the store connectors, and `qa.agents.<group>` in `.factory/config.json` swaps the agent for one group
 - `tests/` — `python3 tests/test_fx.py` runs fx and the hook against a fake `gh`

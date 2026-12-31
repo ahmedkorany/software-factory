@@ -3,7 +3,7 @@ name: address
 description: Address the open review and QA threads on a PR — fix, reply with the commit, resolve; escalate disagreements to the owner; then hand over to the stage `fx next` names.
 disable-model-invocation: true
 argument-hint: "<pr#>"
-allowed-tools: Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx threads *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx next *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx reply *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx report *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx review-post *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx pr *) Bash(git add *) Bash(git commit *) Bash(git push*)
+allowed-tools: Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx threads *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx next *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx ready-pr *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx reply *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx report *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx review-post *) Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx pr *) Bash(git add *) Bash(git commit *) Bash(git push*)
 ---
 
 PR = `$ARGUMENTS`. Work on the PR's branch. If `fx next` says `ask-owner`, stop: send the owner one message (fx's budget line, what is left, your recommendation) and wait.
@@ -12,6 +12,7 @@ PR = `$ARGUMENTS`. Work on the PR's branch. If `fx next` says `ask-owner`, stop:
    No open thread, but `fx next` said address because QA failed on the head: read the QA report on the PR. A code failure → fix it (steps 3, 8); QA then re-runs on the new head what `fx next` says (the failed groups, or with a qa-map the failed checks + the radius). An infra or flaky failure with nothing to fix → tell the owner; re-run the qa stage on the same head only when the owner says so.
 2. Evaluate each with superpowers:receiving-code-review (verify against the code; don't accept or reject reflexively). Sort into **fix** and **dispute**.
 3. Fix group: critical first. For bugs, use superpowers:systematic-debugging and add a failing test before the fix (superpowers:test-driven-development). Commit per thread or per small group, message `fix: <title> (review) Refs #<task>`; push once after the last fix commit of the round, before step 4. If the fixes change what the PR does, rewrite the summary file and re-run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx pr <task#…> --summary-file <file>`: it updates the open PR's title and fx sections.
+   Before pushing a CI fix, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx ready-pr <PR> --undo` if the next-stage reason names `--undo`.
 4. For each fixed thread: `fx reply <PR> <thread-id> --fixed <sha>` — replies "Fixed in <sha>" on the thread and resolves it.
    `fx reply --fixed` is refused on "Case protection:" threads; only an owner waiver (`--ignore`) clears them.
 5. Dispute group: do NOT resolve. Ask the owner in chat, one line each: thread location, the finding, why you think it should be waived. Only when the owner explicitly agrees for that thread: `fx reply <PR> <thread-id> --ignore "<owner's reason>"` (a permission prompt asks them to confirm). The reply documents the waiver on the PR.

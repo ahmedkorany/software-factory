@@ -1,7 +1,7 @@
 {
   "name": "software-factory",
   "displayName": "Software Factory",
-  "version": "0.15.5",
+  "version": "0.16.0",
   "description": "Superpowers as a GitHub software factory: specs and tasks as issues with priority, dependencies and parallel waves; PRs that close their tasks; debate code reviews and automated QA posted to the PR; board lanes and task reports kept up to date automatically; merge only when review and QA are clear.",
   "author": { "name": "Ahmed Korany" },
   "license": "MIT",

@@ -28,6 +28,7 @@ With FAKE_RELAY_GARBAGE=1 it appends non-UTF-8 partial bytes as the last
 events.jsonl line. Run via FX_RELAY_CMD="<python> tests/fake_relay.py".
 """
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -80,6 +81,10 @@ def main():
     with open(os.path.join(out, "relay.pid"), "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     open(os.path.join(out, "stderr.txt"), "w", encoding="utf-8").write("")
+    if os.environ.get("FAKE_RELAY_PRINT_GH_ENV"):
+        # Prove exact inheritance without writing a credential to the relay log.
+        print(json.dumps({k: hashlib.sha256(os.environ[k].encode()).hexdigest()
+                          for k in ("GH_TOKEN", "GITHUB_TOKEN") if k in os.environ}), flush=True)
     mode = os.environ.get("FAKE_RELAY_MODE", "done")
 
     def result_payload(base):

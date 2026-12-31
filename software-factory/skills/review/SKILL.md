@@ -3,15 +3,12 @@ name: review
 description: Debate code review of a PR — independent reviewers, an Opus judge, findings posted as resolvable PR threads.
 disable-model-invocation: true
 argument-hint: "<pr#>"
-allowed-tools: Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx *) Bash(gh pr diff *) Bash(gh pr view *)
+allowed-tools: Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx *)
 ---
 
 PR = `$ARGUMENTS`. Scratch dir = your scratchpad. Run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx next <PR>` first: if it says `ask-owner`, start no reviewer — send the owner its line, what one more round costs and your recommendation, and wait.
 
-1. Save context to files (never paste them into prompts):
-   - `gh pr diff <PR> > <scratch>/pr<PR>.diff`
-   - `gh pr view <PR> --json title,body,files > <scratch>/pr<PR>.json` (body lists the `Closes #N` tasks)
-   Count changed lines from the diff (`+`/`-` lines).
+1. Save context to files (never paste them into prompts): `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx snapshot <PR> --for review --dir <scratch>` (writes `<scratch>/pr<PR>.diff` and `<scratch>/pr<PR>.json`; body lists the `Closes #N` tasks). Count changed lines from the diff (`+`/`-` lines).
 2. Round 1 — independent reviews, **in one message, in parallel**, `software-factory:reviewer` agents. Take the fan-out from the `fx next` line (`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/fx next <PR>`):
    - `lane quick: 1 reviewer (lens all); judge only on major+` → one reviewer, lens `all`; skip round 2 unless it reports a major or critical finding.
    - `lane standard: 1 reviewer (lens all)` → one reviewer, lens `all`. `lane standard: 2 reviewers (correctness, risk) + judge` → two reviewers, lens `correctness` and lens `risk`.
