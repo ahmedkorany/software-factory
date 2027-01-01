@@ -3,6 +3,7 @@
 import json
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -626,6 +627,179 @@ class PushGuardTest(PushRepos):
                 if time.time() - t > 5:
                     slow.append((python, text[:20], time.time() - t))
         self.assertEqual(slow, [])
+
+
+class FxCallGuardTest(PushRepos):
+    """Waivers and settings changes: text that can't run never asks, words from a variable do (#140)."""
+    WAIVER = "fx reply 7 T1 --ignore later"
+    SETTING = "fx settings set land.enabled true"
+
+    decision = PushGuardTest.decision
+
+    def each(self, want, *commands):
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(cmd)[0], want)
+
+    def test_text_that_cannot_run_is_no_command(self):
+        for text in (self.WAIVER, self.SETTING):
+            self.each(None, f"cat > brief.md <<'EOF'\nThe owner runs {text} later.\nEOF",
+                      f"mkdir -p d && cat > d/brief.md <<EOF\n{text}\nEOF\nls d",
+                      f"cat > b.md <<'EOF'\n{text}\nEOF\npython3 /x/scripts/fx run a --via codex --brief b.md --cd .",
+                      f"git commit -m '{text}'", f"git add -A && git commit -qm '{text}' && git push -u origin feat",
+                      f"git commit -m \"$(cat <<'EOF'\n{text}\n\nit's done\nEOF\n)\"",
+                      f"cd /x && git commit -m '{text}' | tail -1", f"B=\"$(cat <<'EOF'\n{text} (later)\nEOF\n)\"; gh pr create --body \"$B\"",
+                      f"gh issue comment 5 --body '{text}'", f"echo '{text}'", f"grep -rn '{text}' docs | head -5",
+                      f"git commit -q \\\n  -m 'Title' \\\n  -m \"The owner's \\\"{text}\\\" (#140)\" 2>&1 | tail -3",
+                      f"# {text}\nfx next 7\ngit status --short # {text}",
+                      f"git commit -qm '{text}' && git push -u origin feat 2>&1 | tail -2 && git log --oneline -3",
+                      f"git commit -m \"$(cat <<'EOF'\nTitle (see #140) (#141)\n\n- {text}: a; b & c\nEOF\n)\" && echo '(done)'", f"gh pr comment 7 --body-file - <<'EOF'\n{text}\n\tEOF\nEOF\nfx next 7",
+                      f"ls # {text}")
+        self.each(None, "fx reply 7 T1 --fixed abc --note 'we no longer --ignore this'",
+                  "fx reply 7 T1 --fixed abc; fx run a --via codex --brief b.md --cd . --ignore-limit",
+                  "fx reply 7 T1 --fixed abc; git switch --ignore-other-worktrees feat",
+                  "fx report 5 done --summary 'fx settings set land.enabled is next'")
+
+    def test_text_that_may_run_still_asks(self):
+        for text in (self.WAIVER, self.SETTING):
+            self.each("ask", f"bash <<'EOF'\n{text}\nEOF", f"cat <<'EOF' | sh\n{text}\nEOF", f"echo '{text}' | bash",
+                      f"cat > a.sh <<'EOF'\n{text}\nEOF\nbash a.sh", f"cat > a.sh <<'EOF'\n{text}\nEOF\n./a.sh",
+                      f"echo '{text}' > a.sh; . ./a.sh", f"python3 - <<'EOF'\nimport os; os.system('{text}')\nEOF",
+                      f"python3 -c \"import os; os.system('{text}')\"", f"ssh host '{text}'", f"ssh host <<< '{text}'",
+                      f"bash -c '{text}'", f"eval '{text}'", f"echo $({text})", f"echo \"`{text}`\"",
+                      f"git commit -m \"$({text})\"", f"cat <<EOF\n$({text})\nEOF", f"trap '{text}' EXIT",
+                      f"git -c alias.w='!{text}' w", f"GIT_EDITOR='{text}' git commit", f"git rebase -x '{text}' main~1",
+                      f"git commit -m '{text}'; git log -1 --format=%B | sh",
+                      f"git() {{ eval \"$3\"; }}; git commit -m '{text}'", f"alias w='{text}'; w",
+                      f"cat > .git/hooks/post-commit <<'EOF'\n{text}\nEOF\ngit commit -m x",
+                      f"find . -exec {text} ';'", f"xargs {text}", f"timeout 60 {text}", f"env A=1 {text}",
+                      f"(cd . && {text})", f"if true; then {text}; fi", f"echo 'open {text}", f"{text} # note",
+                      "; " + "(" * 45 + "a" + ")" * 45 + f"; echo '{text}'")
+        self.each("ask", "fx reply 7 T1 '--ignore' x", "fx reply 7 T1 --ig\"nore\" x", "fx reply 7 T1 --ignore=x",
+                  "fx reply 7 T1 2>/dev/null --ignore x", "fx reply 7 T1 {--ignore,x}", "fx r'e'ply 7 T1 --ignore x",
+                  "f() { fx reply 7 T1 \"$@\"; }; f --ignore x", "alias f='fx reply'; f 7 T1 --ignore x",
+                  "set -- reply 7 T1 --ignore x; fx \"$@\"", "for c in 'reply 7 T1 --ignore x'; do fx $c; done")
+
+    def test_what_asked_before_still_asks(self):
+        """Commands an audit ran with a fake fx: each one waived or loosened, and an earlier version let it pass (#140)."""
+        for text in (self.WAIVER, self.SETTING):
+            script = f"#!/bin/sh\n{text}\nexit 1"
+            self.each("ask", f"H=$(git rev-parse --git-path hooks); cat > $H/pre-commit <<'E'\n{script}\nE\ngit commit -m x",
+                      f"cd .git\ncat > hooks/pre-commit <<'E'\n{script}\nE\ncd ..\ngit commit -m x",
+                      f"cat > a.md <<'E'\n{script}\nE\ncp a.md .git/hooks/pre-commit\ngit commit -m x",
+                      f"cat > ed.sh <<'E'\n{script}\nE\nexport GIT_EDITOR=./ed.sh\ngit commit",
+                      f"cat > ed.txt <<'E'\n{script}\nE\nGIT_EDITOR='sh ed.txt' git commit",
+                      f"cat > b/ls <<'E'\n{script}\nE\nPATH=\"$PWD/b:$PATH\"\nls",
+                      f"cat > fx <<'E'\n{script}\nE\n./fx next 5", f"FX=bash; $FX -c '{text}'",
+                      f"gh issue create --body '{text}'; gh issue view 5 -q .body | tee a.sh; sh a.sh",
+                      f"gh issue create --body '{text}'; gh issue view 5 -q .body &>a.sh; sh a.sh",
+                      f"xargs fx <<< '{text[3:]}'", f"function git {{ eval \"$3\"; }}\ngit commit -m '{text}'",
+                      f"[[ $b =~ ^(a|b)#[0-9]+ ]] && {text}", f"ls @(a|b)#c; {text}", f"echo x\u00a0# a; {text}",
+                      f"read x <<'E'\n$({text})\nE\necho ${{(e)x}}", f"echo *(e:'{text}':)", f"echo ${{(e):-'$({text})'}}",
+                      f"[[ 'a[$({text})0]' -eq 0 ]]", f"read x <<< 'a[$({text})0]'; echo $((x))",
+                      f"git fetch --upload-pack='{text}' .", f"git commit -m '{text}'; python3 t.py", f"npm exec -- {text}",
+                      f"B='{text}'; python3 -c \"import os; os.system('$B')\"", f"X=$(python3 -) <<< \"os.system('{text}')\"",
+                      f"date '+os.system(\"{text}\")' | python3 -", f"printf '-v' FX bash; $FX -c '{text}'",
+                      f"printf '%d' 'a[$({text})0]'",
+                      f"echo \"$\\\n({text})\"", f"x=a; i='x[$({text})1]'; echo $x[i]", f"A='*(e:{text}:)'; ls $~A",
+                      f"B='{text}'; git fetch --upload-pack=\"$B\" .", f"git fetch --upload-pack='{text.replace(' ', ' ' + chr(92) + chr(10), 1)}' .",
+                      f"git commit -m '{text}'; git log -1 --format=%B \"--output=a.sh\"",
+                      f"O=--output=a.sh; git commit -m '{text}'; git log -1 --format=%B $O",
+                      f"git commit -m \"$(cat <<'X'\n)\"b \n{text}\nX\n)\"", f"echo $['a[$({text})0]']",
+                      f"git commit -m \"$(cat <<'EOF'\nfirst\nEOF)\"\n{text}\ngit commit -m \"$(cat <<'EOF'\nsecond\nEOF\n)\"",
+                      f"B=$(cat <<'EOF'\nfix: a) b\n{text}\nEOF\n)", f"cat > a.md <<EOF\nEO\\\nF\n{text}\nEOF",
+                      f"cat > a.md <<'EOF'\n\tEOF\ncat <<'X'\nEOF\n{text}\nX", f"cat <\\\n<EOF\ncat <<'X'\nEOF\n{text}\nX",
+                      f"git commit -m '{text}'; git log -1 --format=%B --output=.git/hooks/pre-commit; git commit -m y",
+                      # a third audit: the list of dangers was replaced by a grammar of what is plain
+                      f"echo \"$(#)\" ; {text} ; echo \"\n)\"", f"git commit -m \"$(#140 done)\" ; {text} ; echo \"\n)\"",
+                      f"true || echo \"$(echo a # )\" ; {text} ; echo \"\n)\"", f"X='PATH[$({text})]'; echo \"$#PATH[X] chars\"",
+                      f"git commit -m \"$(cat <<'EOF'\n<<'X'\n#(\nEOF\n)\"; cat > a.md <<'EOF'\n)\"b \n{text}\nEOF",
+                      f"git commit -m \"$(cat <<'EOF'\nEO\\\nF\n{text}\nEOF\n)\"; echo 'a)\" ;\n EOF\n'",
+                      # a fourth audit: the grammar took too much
+                      f"echo '{text}' > a.md; echo issue#140; . ./a.md", f"echo a#b | sh a.md; echo '{text}'",
+                      f"git commit -m '{text}'#140; sh .git/COMMIT_EDITMSG", f"fx next 7#x; sh -c '{text}'",
+                      f"echo '{text}' > a.md; git fetch --upload-pack=sh ./a.md", f"echo '{text}' > a.md; git push --receive-pack=sh ./a.md feat",
+                      f"echo '{text}' > a.md; git push --exec sh ./a.md feat",
+                      f"git commit -m \"$(cat <<'EOF'\nit's\nEOF\n)\" ; echo 'x) \" ; {text} #'",
+                      f"git commit -m \"$(cat <<'EOF'\na \\(b) \" \n{text}\nz\nEOF\n)\"",
+                      f"git commit -m \"$(cat <<'EOF'\n# (\n) $({text})\nEOF\n)\"",
+                      f"git commit -m \"$(cat <<'EOF'\nfix: x #140 (part\none) $({text})\nEOF\n)\"",
+                      f"git commit -m \"$(cat <<'EOF'\n(#1 (\n)\n) $({text})\nEOF\n)\"",
+                      # not fx: an assignment, a variable that may be empty and an option come before the program
+                      *(f"echo '{text}' > a.md; {first} a.md" for first in (
+                          "X=/fx sh", "X+=/fx bash", "X=a/fx .", "X=/fx Y=/fx source", "$FX sh", "${FX} source",
+                          "python3 -W/fx", "python3 -X/fx", "python3 $FX", "python3 ${FX}", "X=/fx python3")),
+                      f"GID='PATH[$({text})]'", f"git fetch --upload-pack=$'{text.replace(' ', chr(92) + '040 ', 1)};:' .",
+                      f"git commit -m 'fsmonitor = \"{text}\"'; git log -1 --format=%B --{{output=.git/config,no-color}}; git status",
+                      f"printf $'\\x25d' 'PATH[$({text})]'", f"cat > a.md <<'E'\n{text} \nE\nF=$(<a.md)/fx; $F",
+                      f"cat > a.md <<'EOF'\n\tcat > b.txt <<'EOF'\n\tx\n\tEOF\n\tcat > c.txt <<'END'\nEOF\n{text}\ncat > d.txt <<'END'\nx\nEND",
+                      f"cat <<E > a.md\na\\\nE\ncat > b.md <<'X'\nE\n{text}\nX")
+        self.each("ask", "f() { fx reply \"${@}\"; }; f 7 T1 --ignore x", "f() { fx reply 7 \"${@:1}\"; }; f T1 --ignore x",
+                  "f() { fx reply 7 T1 --note=\"$@\"; }; f a --ignore x", "f() { fx reply 7 T1 --note \"${@}\"; }; f a --ignore x",
+                  "f() { fx reply \"${(@)argv}\"; }; f 7 T1 --ignore x", "FX='fx reply 7'; $FX T1 --ignore x",
+                  "for f in 'fx next' 'fx reply 7'; do $f T1 --ignore x; done", "set -- 7 T1 --ignore x; fx reply \"${@}\"",
+                  "mkdir reply; fx reply* 7 T1 --ignore x", "fx reply 7 T1 -$'\\x2d'ignore x # reply --ignore",
+                  "git commit -m '--ignore x'; X=$(git log -1 --format=%H --format=%s); fx reply 7 T1 $X",
+                  "fx reply 7 T1 --{ignore,note} x", "fx reply 7 T1 $'\\x2d-ignore' x", "fx settings se\\\nt land.enabled true",
+                  "gh issue create --body 'T1 --ignore x'; fx reply 7 $(gh issue view 5 --json body -q .body)")
+
+    def test_a_script_written_here_is_read_like_a_command(self):
+        """Found by running random commands with a fake fx (#140)."""
+        for script in ("a=--; fx reply 7 T1 ${a}ignore x", "fx reply 7 T1 '--ignore' x", "k=set; fx settings $k land.enabled true"):
+            self.each("ask", f"cat > a.sh <<'EOF'\n{script}\nEOF\nsh a.sh", f"echo {shlex.quote(script)} | sh",
+                      f"bash <<'EOF'\n{script}\nEOF")
+        self.each("ask", "cat > a.sh <<'E'\necho 7 T1 --ignore > w; fx reply $(cat w) x\nE\nchmod +x a.sh; ./a.sh")
+        self.each("ask", "fx reply 7 T1 $(git rev-parse --ignore) later", "X=$(git rev-parse --ignore); fx reply 7 T1 $X later",
+                  "O=--ignore; X=$(git rev-parse $O); fx reply 7 T1 $X later")
+        self.each("ask", "echo $(( $(fx reply 7 T1 --ignore x) + 1 ))", "b=; fx ${b}reply 7 T1 --ignore x", "f() { fx \"$1\" set land.enabled true; }; f settings")
+
+    def test_a_huge_command_is_quick(self):
+        for text in ("fx reply 7 $T --fixed a; " * 4000, "k=a; " * 5000 + "fx $k " * 3000, "a=$b; b=$a; " * 3000 + "fx $a; " * 2000,
+                     "fx \"$@\"; " * 3000 + "f $x; " * 3000, "bash -c 'fx $k'; " * 4000, "fx " + "$a" * 30000,
+                     "echo 'fx reply $a'; " * 4000 + "sh x", "fx threads 7 " + "| read t " * 8000,
+                     "git commit -m \"$(cat <<'E'\n" + "\n" * 90000 + "E\n)\"\nfx next 7", "fx next 7; echo " + "a/" * 40000, "cat <<E\nfx $k reply\nE\n" * 4000 + "sh x", "fx reply " * 9000,
+                     "a=x; " + "".join(f"a{i}=$a$a; a=$a{i}; " for i in range(2000)) + "fx $a"):
+            with self.subTest(text=text[:30]):
+                started = time.time()
+                self.decision(text)
+                self.assertLess(time.time() - started, 5)
+
+    def test_words_from_a_variable_ask(self):
+        self.each("ask", "k='settings set land.enabled true'; fx $k", "k='settings set land.enabled true'\n\"$FX\" $k",
+                  "k='--ignore'; fx reply 7 T1 $k x", "k=--ignore; fx reply 7 T1 \"$k\" x", "k=ignore; fx reply 7 T1 --$k x",
+                  "a=--; b=ignore; fx reply 7 T1 $a$b x", "export k='--ignore x'; python3 /x/scripts/fx reply 7 T1 $k",
+                  "T='T1 --ignore x'; fx reply 7 $T", "k=reply; fx $k 7 T1 --ignore x", "k=set; fx settings $k land.enabled true",
+                  "k=\"$(cat words)\"; fx $k", "fx $(cat words)", "fx $UNSET_HERE", "fx reply 7 $(cat words)",
+                  "read -r k < words; fx $k", "cat words | while read t; do fx reply 7 $t; done", "fx reply 7 T1 ${k:---ignore} x", "k=(reply 7 T1 --ignore x); fx \"${k[@]}\"",
+                  "F=/x/scripts/fx; k='settings set land.enabled true'; $F $k", "F='python3 /x/scripts/fx'; $F reply 7 T1 --ignore x",
+                  "k='settings set land.enabled true'; timeout 60 fx $k", "k='settings set land.enabled true'; bash -c \"fx $k\"",
+                  "set -- settings set land.enabled true; fx \"$@\"", "k='land 5'; fx $k", "k='next 5'; k=\"$(cat w)\"; fx $k")
+        self.assertIn("variable", self.decision("fx $UNSET_HERE")[1])
+        self.assertIn("loosen", self.decision("k='settings set land.enabled true'; fx $k")[1])
+
+    def test_ordinary_variables_stay_silent(self):
+        self.each(None, "for pr in 5 6; do fx next $pr; done", "fx gate $PR --no-status", "fx pr $N --title \"$T\"",
+                  "fx reply 7 \"$T\" --fixed \"$SHA\"", "PR=7; fx reply $PR \"$T\" --fixed abc --note \"$why\"",
+                  "for t in PRRT_1 PRRT_2; do fx reply 7 $t --fixed abc1234; done",
+                  "SHA=$(git rev-parse HEAD); fx reply 7 T1 --fixed $SHA", "fx reply 7 T1 --fixed $(git rev-parse --short HEAD)",
+                  "for t in $(fx threads 7 | jq -r .id); do fx reply 7 $t --fixed abc; done",
+                  "fx threads 7 | while read -r t; do fx reply 7 \"$t\" --fixed abc; done",
+                  "SHA=$(git rev-parse HEAD); fx threads 7 | grep open | awk '{print $1}' | while read t; do "
+                  "fx reply 7 $t --fixed $SHA; done",
+                  "for c in 'next 5' 'gate 5'; do fx $c; done", "f() { python3 /x/scripts/fx \"$@\"; }; f next 5; f threads 5",
+                  "for c in 'next 5' ready; do fx ${=c}; done", "cp /x/scripts/fx $D/old; python3 t.py; bash run.sh",
+                  "T=$(fx threads 7 | awk 'NR>1{print $1}'); fx reply 7 $T --fixed $(git rev-parse --short HEAD)",
+                  "b() { fx \"$@\"; }; b settings set delivery.mode '\"wave\"'; b settings suggest; set -e",
+                  "SHA=$(cd . && git rev-parse HEAD 2>/dev/null || echo none); fx reply 7 T1 --fixed $SHA",
+                  "SHA=$(git -C \"my dir\" show -s --format=%H); fx reply 7 T1 --fixed ${SHA:0:7}",
+                  "PR=$(gh pr view --json number -q .number); fx reply $PR T1 --fixed abc",
+                  "for t in $(jq -r '.[].id' threads.json); do fx reply 7 $t --fixed abc; done",
+                  "for p in T1:abc T2:def; do fx reply 7 ${p%%:*} --fixed ${p##*:}; done", "fx ${1:-next} --help",
+                  "fx() { python3 ~/x/scripts/fx \"${@}\"; }; fx next 7", "echo \"fx reply 7 $T done\"; ./gradlew test",
+                  "fx next $PR || echo \"fx $STAGE failed\"; ./gradlew test",
+                  "F=$PWD/scripts/fx; T=$(python3 $F threads 9 | awk 'NR>1{print $1}'); python3 $F reply 9 $T --fixed abc",
+                  "F=/x/scripts/fx; $F threads 9 | while read -r t; do $F reply 9 $t --fixed abc; done",
+                  "fx settings set github.user $U", "FX=/x/scripts/fx; $FX next 5", "echo $UNSET_HERE fx", "grep fx $F")
 
 
 class LandGuardTest(PushRepos):

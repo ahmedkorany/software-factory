@@ -138,6 +138,10 @@ def _scripts(words, here):
     return []
 
 
+class Full(list):
+    """Events that also have ("text", …): heredocs and here-strings that no shell here reads."""
+
+
 class Reader:
     """Reads shell text into events: ("cmd", words), ("op", what follows it: `&&`, `||`, `|`, `;` or `;;`), and
     ("enter"/"leave", None) around a subshell."""
@@ -192,6 +196,8 @@ class Reader:
                         doc[2] = True
                 name = words[min(first(words), len(words) - 1)]
                 cases += (name == "case") - (name == "esac" and cases > 0)
+                if isinstance(self.events, Full):
+                    self.events += [("text", parts(h)[0]) for h in here]
                 for s in scripts(words, here):
                     if name == "eval":
                         if self.depth >= MAX_DEPTH:
@@ -238,7 +244,7 @@ class Reader:
                 if op != "|":
                     piped = []
             elif c == "(":
-                m = ARITHMETIC.match(t, self.pos)
+                m = self.arithmetic()
                 if m:
                     self.pos = m.end()
                 else:
@@ -259,6 +265,11 @@ class Reader:
                 words.append(self.word())
                 word_end = self.pos
         end()
+
+    def arithmetic(self):
+        m = ARITHMETIC.match(self.text, self.pos)
+        # `$(( $(a) + 1 ))` runs a; only the Full events tell, so that pushes are read as before
+        return None if m and isinstance(self.events, Full) and re.search(r"\$\([^(]|`", m.group()) else m
 
     def unclosed(self, start):
         if self.open is None:
@@ -305,7 +316,7 @@ class Reader:
             else:
                 self.unclosed(start + 1)
         elif t.startswith("$(", start):
-            m = ARITHMETIC.match(t, start)
+            m = self.arithmetic()
             if m:
                 self.pos = m.end()
             else:
@@ -375,6 +386,8 @@ class Reader:
         if not marks:
             return
         body, self.pos = t[self.pos:marks[0]], min(marks[0] + len(t[marks[0]:].split("\n", 1)[0]), len(t))
+        if not shell and isinstance(self.events, Full):
+            self.events.append(("text", body))
         if shell:
             self.nested(body if quoted else re.sub(r"\\([`$\\])", r"\1", body))
         elif not quoted and re.search(r"[$`]", body):  # the shell runs `$(…)` in it
@@ -384,11 +397,14 @@ class Reader:
             inner.until("", RUN_QUOTED, True, 0)
 
 
-def read(text):
-    """The commands `text` runs, as events in order. Unreadable when it is nested too deeply."""
-    events = []
+def read(text, strict=False):
+    """The commands `text` runs, as events in order. Unreadable when it is nested too deeply.
+    `strict`: the events are Full, and a quote that never closes is Unreadable too."""
+    events = Full() if strict else []
     try:
         reader = Reader(text, events).read()
+        if strict and reader.open is not None:
+            raise Unreadable
         if reader.open is not None:  # a quote that never closes: read on after it, so that it hides nothing
             Reader(text[reader.open + 1:], events).read()
     except RecursionError:

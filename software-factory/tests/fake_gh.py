@@ -440,7 +440,7 @@ elif args[:2] == ["pr", "view"]:
                 st["merged"].append(n)
                 st.pop("queued")
         if st["merged"]:
-            info["state"] = "MERGED"
+            info.update(state="MERGED", mergedAt=st.get("merged_at", "2026-01-01T00:00:00Z"))
         if not st.get("omit_base"):  # baseRefName is omitted here on purpose only in fallback tests
             info["baseRefName"] = st.get("base_branch", st.get("default_branch", "main"))
         out(info)
@@ -569,7 +569,8 @@ elif args[0] == "api" and args[1] == "graphql":
                  "message": "Could not resolve to a node with the global id of 'PVT_1'"}]})
             rc = 1
         else:
-            out({"data": {"node": {"id": "PVT_1"}}})
+            out({"data": {"node": {"id": "PVT_1", **({"viewerCanUpdate": (account or {}).get("board_access") != "read"}
+                                                 if "viewerCanUpdate" in q else {})}}})
     elif ":issue(number:" in q:
         res = {}
         errs = []
@@ -593,6 +594,7 @@ elif args[0] == "api" and args[1] == "graphql":
             far = [{"number": 1, "state": x, "repository": {"nameWithOwner": "acme/other"}}
                    for x in st.get("far_subs", {}).get(n, [])]
             res["i" + n] = {"id": f"I_{n}", "number": i["number"], "state": i["state"].upper(),
+                            "stateReason": (i.get("state_reason") or "").upper() or None,
                             "body": i["body"], "blockedBy": {"nodes": blocked_by},
                             "parent": up and {"number": up["number"], "repository": here},
                             "subIssues": {"totalCount": len(kids + far), "nodes": far + [
@@ -616,6 +618,7 @@ elif args[0] == "api" and args[1] == "graphql":
             out({"data": {kind: {"projectV2": None}}})
         else:
             out({"data": {kind: {"projectV2": {"id": "PVT_1", "title": "Factory board",
+                **({"viewerCanUpdate": (account or {}).get("board_access") != "read"} if "viewerCanUpdate" in q else {}),
                 "items": {"totalCount": st.get("project_items", 0)}, "fields": {"nodes": [
                 {"id": "F_status", "name": "Status", "options": st.get("status_options",
                  [{"id": "o1", "name": "Todo"}, {"id": "o2", "name": "In Progress"}, {"id": "o3", "name": "Done"}])},
@@ -729,6 +732,8 @@ elif args[0] == "api":
         n = path.split("/")[-1]
         if method == "GET" and int(n) in st.get("issue_get_fail", []):
             http_error(500, "Server error")
+        elif int(n) in st.get("deleted_issues", []):
+            http_error(410, "This issue was deleted")
         elif n not in st["issues"] and int(n) not in st.get("pr_numbers", []):
             http_error(404, "Not Found")
         elif int(n) in st.get("pr_numbers", []):  # the issues API also serves pull requests
@@ -900,8 +905,8 @@ elif args[0] == "api":
                 review.pop("node_id", None)
         out(reviews)
     elif re.search(r"pulls/\d+/comments", path) and method == "POST":
-        if st.get("thread_post_fail") and body.get("subject_type") == "file":
-            f_ = st["thread_post_fail"]
+        f_ = st.get("thread_post_fail") or body.get("subject_type") == "file" and st.get("file_post_fail")
+        if f_:
             http_error(f_[0], f_[1]) if isinstance(f_, (list, tuple)) else http_error(f_, "Validation Failed")
         st["comments"].append(body)
         # file-level review comments open resolvable threads, like GitHub; fx posts as the authed user
@@ -924,7 +929,8 @@ elif args[0] == "api":
         if st.get("status_post_fail"):  # GitHub refuses the status (403 limit, 422 invalid context, …)
             f_ = st["status_post_fail"]
             http_error(f_[0], f_[1]) if isinstance(f_, (list, tuple)) else http_error(f_, "Forbidden")
-        st["statuses"].append(dict(body, sha=path.split("/")[-1], creator={"login": st.get("me", "factory-bot")}))
+        st["statuses"].append(dict(body, sha=path.split("/")[-1], creator={"login": st.get("me", "factory-bot")},
+                                   created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
         out({})
     elif re.fullmatch(r"repos/acme/app/commits/[0-9a-z]+(\?.*)?", path):
         if st.get("detail_fail"):
@@ -943,7 +949,7 @@ elif args[0] == "api":
                 if x.get("sha") == sha:
                     latest[x["context"]] = x
             sts = [{"context": c, "state": x["state"], "description": x.get("description"),
-                    "creator": x.get("creator")} for c, x in latest.items()]
+                    "creator": x.get("creator"), "created_at": x.get("created_at")} for c, x in latest.items()]
             pp = int((re.search(r"per_page=(\d+)", path) or [0, 30])[1])
             out({"statuses": page_of(sts, path, default_pp=pp if 0 < pp <= 100 else 100),
                  "total_count": len(sts)})
@@ -954,6 +960,7 @@ elif args[0] == "api":
         cid = 500 + len(st.setdefault("issue_comments", []))
         st["issue_comments"].append({"id": cid, "issue": n, "body": body["body"],
                                      "author_association": "COLLABORATOR",  # fx posts as the authenticated user
+                                     "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                      "user": {"login": st.get("me", "factory-bot")}}); out({"id": cid})
     elif re.search(r"issues/\d+/comments", path):
         n = re.search(r"issues/(\d+)/comments", path).group(1)

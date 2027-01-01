@@ -6,6 +6,7 @@ Run the whole gate: python3 software-factory/tests/test_fx.py
 Must not import test_fx (test_fx imports this module instead).
 """
 import argparse
+import calendar
 import importlib.machinery
 import importlib.util
 import json
@@ -23,6 +24,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FX = os.path.join(ROOT, "scripts", "fx")
@@ -1055,6 +1057,208 @@ class WaitKillTest(RunsBase):
         os.makedirs(rd, exist_ok=True)
         with open(os.path.join(rd, "result.json"), "w", encoding="utf-8") as f:
             json.dump(data, f)
+
+    # ------------------------------------------------- issue #140: stall clocks
+    def test_agy_log_is_its_sign_of_life(self):
+        # agy's relay never writes events.jsonl: agy.log (and stderr.txt) grow instead.
+        fxmod = self.fxmod()
+        fxmod.tree_alive = lambda rec, persist=True: True
+        now = time.time()
+        fxmod.save_run(self.running_rec(via="agy", started_at=now - 1000, stall_s=900))
+        rd = os.path.join(self.dir, ".factory", "runs", "a")
+        log = os.path.join(rd, "agy.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("I1231 17:20:00 running a long background test\n")
+        os.utime(log, (now - 60, now - 60))
+        rec = fxmod.load_run("a")
+        self.assertEqual(fxmod.evaluate(rec, now, skip_progress=True), ("running", ""))
+        self.assertIn(" 1m ", fxmod._run_row(rec, now)[0])
+        os.utime(log, (now - 950, now - 950))
+        self.assertEqual(fxmod.evaluate(rec, now, skip_progress=True),
+                         ("stalled", "no event for 15m"))
+        # Another relay's log never counts: only its events do.
+        os.utime(log, (now, now))
+        self.assertEqual(fxmod.evaluate(dict(rec, via="codex"), now, skip_progress=True)[0],
+                         "stalled")
+
+    def _slept(self, fxmod, seconds):
+        """Make fxmod see `seconds` of sleep since the run's clock was recorded."""
+        real = fxmod._sleep_offset()
+        fxmod._sleep_offset = lambda: real + seconds
+
+    def test_silence_clock_ignores_sleep(self):
+        fxmod = self.fxmod()
+        fxmod.tree_alive = lambda rec, persist=True: True
+        now = time.time()
+        offset = fxmod._sleep_offset()
+        fxmod.save_run(self.running_rec(started_at=now - 3700, stall_s=900,
+                                        clock_offset=offset))
+        self._slept(fxmod, 3600)
+        self.assertEqual(fxmod.evaluate(fxmod.load_run("a"), now, skip_progress=True)[0],
+                         "running")
+        # Awake silence still ends the run: 100 s before the sleep, 800 s after it.
+        self.assertEqual(fxmod.evaluate(fxmod.load_run("a"), now + 700, skip_progress=True)[0],
+                         "running")
+        self.assertEqual(fxmod.evaluate(fxmod.load_run("a"), now + 801, skip_progress=True),
+                         ("stalled", "no event for 15m"))
+        # `fx runs` reads only: it sees the sleep without saving it.
+        fxmod.save_run(self.running_rec(started_at=now - 3700, stall_s=900,
+                                        clock_offset=offset))
+        self.assertEqual(fxmod.evaluate(fxmod.load_run("a"), now, persist=False,
+                                        skip_progress=True)[0], "running")
+        self.assertNotIn("slept", fxmod.load_run("a"))
+
+    def test_sleep_before_the_last_event_does_not_count(self):
+        fxmod = self.fxmod()
+        now = time.time()
+        rec = {"slept": [[now - 1000, 3600]]}
+        self.assertEqual(fxmod._awake_since(rec, now - 900, now), 900)
+        self.assertEqual(fxmod._awake_since(rec, now - 1100, now), 1000)
+        self.assertEqual(fxmod._awake_since({}, now - 900, now), 900)
+        # Two sleeps with awake time between them.
+        rec = {"slept": [[now - 2000, 500], [now - 100, 600]]}
+        self.assertEqual(fxmod._awake_since(rec, now - 3000, now), 1900)
+
+    def test_dark_wakes_join_into_one_sleep(self):
+        fxmod = self.fxmod()
+        now = time.time()
+        base = fxmod._sleep_offset()
+        rec = self.running_rec(started_at=now - 9000, clock_offset=base)
+        fxmod.save_run(rec)
+        for i in range(1, 60):
+            fxmod._sleep_offset = lambda i=i: base + 90 * i
+            fxmod._note_sleep(rec, now - 6000 + 100 * i, True)
+        self.assertEqual(len(rec["slept"]), 1)
+        self.assertEqual(rec["slept"][0][1], 90 * 59)
+        self.assertEqual(fxmod.load_run("a")["slept"], rec["slept"])
+
+    def test_clock_nudges_and_old_records_are_not_sleep(self):
+        fxmod = self.fxmod()
+        now = time.time()
+        for rec, jump in ((self.running_rec(clock_offset=fxmod._sleep_offset()), 2),
+                          (self.running_rec(clock_offset=fxmod._sleep_offset()), -500),
+                          (self.running_rec(), 3600)):
+            self._slept(fxmod, jump)
+            fxmod._note_sleep(rec, now, False)
+            self.assertFalse(rec.get("slept"), jump)
+
+    def test_no_file_change_clock_ignores_sleep(self):
+        fxmod = self.fxmod()
+        fxmod.tree_alive = lambda rec, persist=True: True
+        fxmod.progress_fingerprint = lambda rec: "same"
+        now = time.time()
+        fxmod.save_run(self.running_rec(started_at=now - 5000, stall_s=99999, timeout_s=99999,
+                                        progress_s=1200, progress_fp="same", progress_at=now - 3700,
+                                        clock_offset=fxmod._sleep_offset()))
+        self._slept(fxmod, 3600)
+        self.assertEqual(fxmod.evaluate(fxmod.load_run("a"), now)[0], "running")
+        self.assertEqual(fxmod.evaluate(fxmod.load_run("a"), now + 1101),
+                         ("ask", "no file change for 20m"))
+
+    def test_run_records_its_clock(self):
+        self.start("a", "busy", "--via", "codex", "--brief", "b.md", "--cd", ".")
+        self.assertAlmostEqual(self.run_record("a")["clock_offset"],
+                               self.fxmod()._sleep_offset(), delta=5)
+
+    def test_the_sleep_clock_is_the_same_in_every_process(self):
+        """Python 3.9 on macOS starts time.monotonic() near zero in each process."""
+        fxmod = self.fxmod()
+        with mock.patch.object(time, "monotonic", return_value=0.001):
+            here = fxmod._sleep_offset()
+        self.assertLess(here, time.time() - 1)
+        code = ("import importlib.machinery as m, sys; sys.dont_write_bytecode = True; "
+                "print(m.SourceFileLoader('fx_clock', sys.argv[1]).load_module()._sleep_offset())")
+        for python in {sys.executable, *filter(os.path.exists, ["/usr/bin/python3"])}:
+            p = subprocess.run([python, "-W", "ignore", "-c", code, FX], capture_output=True, text=True, timeout=60)
+            if p.returncode and python != sys.executable:
+                continue  # a stub without the developer tools
+            with self.subTest(python=python):
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertAlmostEqual(float(p.stdout), here, delta=2)
+
+    # ------------------------------------------------- issue #140: limit reset
+    def test_limit_reset_time(self):
+        fxmod = self.fxmod()
+        at = lambda *t: time.mktime(t + (0,) * (6 - len(t)) + (0, 0, -1))
+        said = at(2026, 12, 31, 15, 16)
+        codex = ("You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+                 "visit https://chatgpt.com/settings/usage to purchase more credits or try again at ")
+        for text, want in (
+                (codex + "3:29 PM.", at(2026, 12, 31, 15, 30)),
+                (codex + "1:31 AM.", None),  # Codex names the date of any other day: this one is over
+                (codex + "3:16 PM.", at(2026, 12, 31, 15, 17)),
+                (codex + "Dec 30th, 2026 4:20 PM.", None),
+                ("usage limit reached, resets 9am", at(2027, 1, 1, 9, 1)),
+                ("usage limit reached, resets in 0s", None),
+                (f"usage limit reached, resets in {'9' * 400}s", None),
+                ("usage limit reached, resets 9am (Mars/Base)", None),
+                ("usage limit reached, resets 9am PST", None),
+                (codex + "Jan 3rd, 2027 4:20 PM.", at(2027, 1, 3, 16, 21)),
+                ("error: Individual quota reached. Please upgrade your subscription to increase "
+                 "your limits. Resets in 54m23s. (response may be truncated)", said + 54 * 60 + 23),
+                ("usage limit reached; try again in 2 days 3 hours 5 minutes.",
+                 said + 2 * 86400 + 3 * 3600 + 300),
+                ("usage limit reached, resets 5pm", at(2026, 12, 31, 17, 1)),
+                ("You've hit your usage limit. Upgrade or try again later.", None),
+                ("usage limit; try again at 25:99 PM", None),
+                ("usage limit; try again at Foo 3rd, 2027 4:20 PM", None),
+                ("quota resets in 400 days", None)):
+            with self.subTest(text=text[-40:]):
+                self.assertEqual(fxmod._limit_reset(text, said), want)
+        utc = lambda *t: calendar.timegm(t + (0,))
+        said = utc(2026, 12, 31, 13, 16)  # 8:16 in New York; the same answers in every local time zone
+        for text, want in (("resets at 11:45 PM UTC", utc(2026, 12, 31, 23, 46)),
+                           ("resets 1pm (UTC)", utc(2027, 1, 1, 13, 1)),
+                           ("resets 9am (America/New_York)", utc(2026, 12, 31, 14, 1))):
+            with self.subTest(text=text):
+                self.assertEqual(fxmod._limit_reset("usage limit reached, " + text, said), want)
+
+    def test_a_limit_can_be_lifted_early(self):
+        """Credits bought after a limit: one run may ignore it, and its success frees the lane."""
+        fxmod = self.fxmod()
+        now = time.time()
+        fxmod.save_run(self.running_rec("old", via="codex", state="limit", started_at=now - 900,
+                                        ended_at=now - 600, limit_until=now + 86400 * 6))
+        args = ("--via", "codex", "--brief", "b.md", "--cd", ".")
+        self.write("b.md", "# brief\n")
+        p = self.fx("run", "a", *args, ok=None, env=self.wenv("done"))
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("--ignore-limit", p.stderr)
+        self.assertIsNotNone(fxmod.active_limit("codex"))
+        p = self.start("a", "done", *args, "--ignore-limit")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.fx("wait", "a", ok=None, env=self.wenv("done")).returncode, 0)
+        self.assertIsNone(fxmod.active_limit("codex"))
+
+    def test_limit_cooldown_uses_the_reported_reset(self):
+        fxmod = self.fxmod()
+        fxmod.kill_tree = lambda rec: None
+        fxmod.save_run(self.running_rec(via="agy"))
+        err = os.path.join(self.dir, ".factory", "runs", "a", "stderr.txt")
+        with open(err, "w", encoding="utf-8") as f:
+            f.write("error: Individual quota reached. Resets in 3h10m.\n")
+        said = os.path.getmtime(err)
+        state, verdict = fxmod.evaluate(fxmod.load_run("a"), time.time())
+        self.assertEqual(state, "limit")
+        rec = fxmod.finish(fxmod.load_run("a"), state, verdict)
+        self.assertAlmostEqual(rec["limit_until"], said + 3 * 3600 + 600, delta=2)
+        # No reset time in the message: the configured cooldown.
+        fxmod.save_run(self.running_rec("b", via="agy"))
+        with open(os.path.join(self.dir, ".factory", "runs", "b", "stderr.txt"), "w",
+                  encoding="utf-8") as f:
+            f.write("quota reached\n")
+        rec = fxmod.finish(fxmod.load_run("b"), "limit", "usage limit: quota reached")
+        self.assertAlmostEqual(rec["limit_until"], rec["ended_at"] + 3600, delta=2)
+
+    def test_limit_on_another_day_names_the_date(self):
+        until = time.time() + 3 * 86400
+        self.write(".factory/runs/old/run.json", json.dumps(
+            {"name": "old", "via": "codex", "model": None, "state": "limit", "limit_until": until}))
+        self.write("b.md", "# brief\n")
+        p = self.fx("run", "a", "--via", "codex", "--brief", "b.md", "--cd", ".",
+                    ok=None, env=self.relay_env("busy"))
+        self.assertIn("until " + time.strftime("%Y-%m-%d %H:%M", time.localtime(until)),
+                      p.stdout + p.stderr)
 
     def test_timeout_arm_only_while_tree_alive(self):
         fxmod = self.fxmod()
@@ -2093,9 +2297,9 @@ class ProgressTest(RunsBase):
         self.assertEqual(p.returncode, 8, p.stdout + p.stderr)
         rec = self.run_record("a")
         self.assertIsNotNone(rec.get("asked_at"))
-        rec["asked_at"] = time.time() - 600  # the owner answered 10 min later
+        for key in ("asked_at", "progress_at", "started_at"):
+            rec[key] -= 600  # the owner answers 10 min later: far more than one full window
         self.fxmod().save_run(rec)
-        time.sleep(2.5)  # the answer lands after more than one full window
         t0 = time.time()
         code, _ = self.settle(self.bg_wait("a"))
         self.assertEqual(code, 8)

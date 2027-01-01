@@ -629,6 +629,23 @@ class FxTest(FxBase):
         self.assertEqual(self.st()["issues"]["5"]["state"], "OPEN")
         self.assertNotEqual(self._plain_lane(5), "Done")
 
+    def test_next_names_the_merge_again_while_its_bookkeeping_is_open(self):
+        for n in (5, 6):
+            self._plain(n, labels=["factory", "lane:quick"])
+        self.patch_state(files=[{"filename": "docs/a.md"}], closing=[5, 6], closes_on_merge=[5, 6],
+                         comment_fail_issues=[6])
+        self.assertEqual(self.fx("merge", "77", ok=None).returncode, 3)
+        p = self.fx("next", "77")
+        self.assertIn("next #77: merge — PR is MERGED, but the merge is not recorded on #6", p.stdout)
+        self.assertNotIn("#5", p.stdout)
+        self.patch_state(comments_fail=True)
+        self.assertIn("next #77: done — PR is MERGED (its reports could not be read", self.fx("next", "77").stdout)
+        self.patch_state(comments_fail=False, comment_fail_issues=[])
+        self.fx("merge", "77")
+        self.assertIn("next #77: done — PR is MERGED\n", self.fx("next", "77").stdout)
+        self.patch_state(merged=[], pr_state="CLOSED", issue_comments=[])  # nothing to record on a PR that was closed
+        self.assertIn("next #77: done — PR is CLOSED\n", self.fx("next", "77").stdout)
+
     def test_merge_then_rerun_posts_nothing_twice(self):
         self._plain(5, labels=["factory", "lane:quick"])
         self.patch_state(files=[{"filename": "docs/a.md"}], closing=[5], closes_on_merge=[5])
@@ -711,6 +728,23 @@ class FxTest(FxBase):
         self.fx("merge", "70")
         self.assertEqual(self.st()["issue_comments"], comments)
         self.assertEqual(self.st()["issues"]["5"]["state"], "OPEN")
+
+    def test_an_old_merge_is_known_by_its_time_when_the_report_moved_on(self):
+        """An entry without a PR on a report that an old fx moved to PR #77: the time tells that it is #70's merge."""
+        self.old_report("release", "done")
+        comments = self.st()["issue_comments"]
+        data = json.loads(comments[0]["body"].split("<!-- fx:data ", 1)[1].rsplit(" -->", 1)[0])
+        ts = next(e["ts"] for e in data["timeline"] if e["event"] == "merged")
+        at = time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M"))
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        self.patch_state(merged=["70"], merged_at=iso(at + 40))
+        self.fx("merge", "70")
+        self.assertEqual(self.st()["issue_comments"], comments)
+        self.assertEqual(self.st()["issues"]["5"]["state"], "OPEN")
+        self.assertIn("next #70: done", self.fx("next", "70").stdout)
+        self.patch_state(merged=["77"], merged_at=iso(at + 7200))  # hours later: another PR's merge
+        self.fx("merge", "77")
+        self.assertEqual(self.bookkeeping(5), {5: ("closed", 2, 0)})
 
     def test_late_merge_on_the_default_base_leaves_closing_to_github(self):
         self._plain(5)
@@ -809,6 +843,25 @@ class FxTest(FxBase):
         self.assertIn("in-progress", labels)
         self.assertIn("customer-ask", labels)
         self.assertEqual(sum(l.startswith("wave:") for l in labels), 1)
+
+    def test_ready_takes_a_reopened_task_out_of_done(self):
+        self.fx("tasks", self.plan)
+        self.board()
+        t1 = self.side()["tasks"]["T1"]["number"]
+        self.fx("close", str(t1))
+        self.assertEqual(self._plain_lane(t1), "Done")
+        s = self.st()
+        s["issues"][str(t1)].update(state="OPEN", state_reason="reopened")  # the owner reopens it on GitHub
+        s["calls"] = []
+        json.dump(s, open(self.state, "w"))
+        self.assertIn(f"#{t1} T1", self.fx("ready").stdout)
+        self.assertEqual(self._plain_lane(t1), "Ready")
+        s = self.st()
+        s["issues"][str(t1)]["state_reason"] = None
+        s["calls"] = []
+        json.dump(s, open(self.state, "w"))
+        self.fx("ready")
+        self.assertFalse([c for c in self.st()["calls"] if "projectItems" in " ".join(c)])  # no board read without one
 
     def test_ready_holds_tasks_sharing_files_with_in_progress(self):
         plan = PLAN.replace('"files": ["api/export.py"]', '"files": ["db/schema.sql"]')
@@ -2164,6 +2217,33 @@ class QaCarryTest(FxBase):
         self.assertIn("## 🧪 QA report — PASS (carried from fff0000)", rep[0]["body"])
         gate = self.fx("gate", "77")
         self.assertIn("gate #77: PASS", gate.stdout)
+
+    def test_carry_needs_the_host_only_checks_on_the_qa_run(self):
+        """A host-only check that the QA'd commit never ran can't be carried; one that ran is, more than once."""
+        self.MERGE = "ddd0000aaa1111"  # the report marker takes real commit ids only
+        self.reviewed()
+        self.qa_pass_with_report()
+        self.merged_head()
+        host = {"name": "ios sim | arm64", "run": "make ios", "why": "needs a simulator"}
+        db = {"name": "db", "run": "make db", "why": "needs postgres", "paths": ["db/**"]}
+        self.write(".factory/config.json", json.dumps({"qa": {"host_only_checks": [host, db]}}))
+        self.refused_posts_nothing("QA on fff0000 shows no result for host-only check(s): ios sim | arm64")
+        self.patch_state(head=self.QA, statuses=[], issue_comments=[
+            c for c in self.st()["issue_comments"] if "fx-qa" not in c["body"]])
+        self.write("qa.json", json.dumps({"sha": self.QA, "summary": "all green", "env": "sim", "checks": [
+            *({"name": f"flow {i}", "kind": "e2e", "status": "pass"} for i in range(160)),
+            {"name": host["name"], "status": "pass"}]}))  # the report shows 150 rows
+        self.fx("qa-post", "77", "qa.json")
+        self.merged_head()
+        self.assertIn("carried QA from fff0000 to ddd0000", self.fx("qa-carry", "77").stdout)
+        again = "eee0000aaa1111"
+        s = self.st()
+        s["commits"].append({"oid": again, "messageHeadline": "Merge main", "parents": [self.MERGE, self.BASE_C]})
+        s["compare"].update({f"main...{self.MERGE}": {"files": [{"filename": "api/x.py"}]},
+                             f"{self.MERGE}...{again}": {"status": "ahead", "files": [{"filename": "README.md"}]}})
+        s["head"] = again
+        json.dump(s, open(self.state, "w"))
+        self.assertIn("carried QA from ddd0000 to eee0000", self.fx("qa-carry", "77").stdout)
 
     def test_no_ci_is_no_checks_error_and_carry_still_holds(self):
         # a repo with no checks configured: 'gh pr checks' exits 1 with empty stdout and says so —
@@ -4058,6 +4138,7 @@ class VersionTest(unittest.TestCase):
                    os.path.join(ROOT, "scripts", "install_agents.py"),
                    os.path.join(ROOT, "hooks", "factory_scope.py"),  # both guards import it
                    os.path.join(ROOT, "hooks", "push_rule.py"),  # the merge guard imports it
+                   os.path.join(ROOT, "hooks", "fx_rule.py"),  # and this one
                    os.path.join(ROOT, "hooks", "merge_guard.py"),
                    os.path.join(ROOT, "hooks", "run_guard.py")]
         seen = False
@@ -5319,7 +5400,7 @@ except ModuleNotFoundError as e:
     if e.name != "test_factory_scope":
         raise
 try:
-    from test_push_rule import LandGuardTest, PushGuardTest, PushLookTest, PushReadTest
+    from test_push_rule import FxCallGuardTest, LandGuardTest, PushGuardTest, PushLookTest, PushReadTest
 except ModuleNotFoundError as e:
     if e.name != "test_push_rule":
         raise
@@ -6338,7 +6419,7 @@ class ReadCacheTest(FxBase):
                 self.patch_state(files=[{"filename": "docs/a.md"}], checks=[{"name": "ci", "bucket": bucket}],
                                  legacy_checks_exit=0)
                 p = subprocess.run(cmd, env=dict(os.environ, FAKE_GH_STATE=self.state),
-                                   capture_output=True, text=True)
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 for code in (0, legacy):
                     self.patch_state(legacy_checks_exit=code)
@@ -8383,6 +8464,29 @@ class QaMapLearnTest(FxBase):
         self.assertIn("map not changed", p.stdout)
         self.assertEqual(self.qmap(), before)
 
+    def test_test_files_the_runner_cannot_load_are_named(self):
+        """A runner that is one test file knows only its own classes. learn skips the other files when `full` runs
+        that file alone, and stops when `full` runs more: a narrow rule would then miss their classes."""
+        # Python 3.14 adds "Did you mean: 'CopyTest'?" for CopyTests.
+        self.write("tests/test_other.py", "import unittest\nfrom app import core\n\n\n"
+                   "class OtherTest(unittest.TestCase):\n    def test_x(self):\n        core.add(1, 1)\n\n\n"
+                   "class CopyTests(unittest.TestCase):\n    def test_y(self):\n        pass\n")
+        p = self.fx("qa-map", "learn")
+        self.assertIn("not traced: tests/test_other.py (OtherTest, CopyTests) — the runner can't load them", p.stdout)
+        self.assertIn("qa-map learn: 6 test classes traced", p.stdout)
+        self.assertEqual(self.rule(self.qmap(), "core.py:add")["tests"], ["AddTest", "CopyTest", "SubprocTest"])
+        m = self.qmap()
+        m["full"] = f"{sys.executable} -m unittest discover tests"
+        self.write(".factory/qa-map.json", json.dumps(m))
+        before = self.qmap()
+        p = self.fx("qa-map", "learn", ok=None)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("tests/test_other.py: the runner can't load OtherTest, CopyTests, but the full command", p.stdout)
+        self.assertEqual(self.qmap(), before)
+        p = self.fx("qa-map", "learn", "--tests", "NoSuchTest", ok=None)  # a name the owner gave is never skipped
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("NoSuchTest: exit 1: AttributeError: ", p.stdout)
+
     def test_a_file_changed_during_learn_stops_it(self):
         self.write("tests/test_core.py", LEARN_TESTS + "\n\nclass EditTest(unittest.TestCase):\n"
                    "    def test_edit(self):\n        open(CORE, 'a').write('# edited\\n')\n"
@@ -9136,6 +9240,40 @@ class SettingsTest(FxBase):
                     self.assertIn(key, p.stderr)
         self.assertEqual((open(path).read(), open(prefs).read()), before)
 
+    def test_set_replaces_the_file_whole_and_never_ends_in_a_traceback(self):
+        self.project({"qa": {"required": False}})
+        path = os.path.join(self.dir, ".factory/config.json")
+        os.chmod(path, 0o640)
+        with open(path, "rb") as held:  # a reader that has the old file open keeps all of it
+            before = held.read()
+            self.fx("settings", "set", "land.enabled", "true")
+            held.seek(0)
+            self.assertEqual(held.read(), before)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        self.assertEqual([f for f in os.listdir(os.path.dirname(path)) if ".tmp" in f], [])
+        prefs, kept = os.path.join(self.dir, "xdg/software-factory/preferences.json"), os.path.join(self.dir, "dotfiles.json")
+        os.makedirs(os.path.dirname(prefs), exist_ok=True)
+        self.write("dotfiles.json", "{}")
+        os.symlink(kept, prefs)  # preferences kept in a dotfiles folder stay there
+        self.fx("settings", "set", "land.enabled", "true", "--global")
+        self.assertTrue(os.path.islink(prefs))
+        self.assertEqual(json.load(open(kept)), {"land": {"enabled": True}})
+        if os.geteuid() == 0:
+            return  # root writes anything
+        now = open(path).read()
+        for target, mode in ((path, 0o444), (os.path.dirname(path), 0o555)):
+            old = os.stat(target).st_mode & 0o777
+            os.chmod(target, mode)
+            try:
+                p = self.fx("settings", "set", "land.enabled", "false", ok=None)
+            finally:
+                os.chmod(target, old)
+            with self.subTest(target=target):
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
+                self.assertIn(".factory", p.stderr)
+                self.assertEqual(open(path).read(), now)
+
     def test_github_user_reads_local_files_only(self):
         """`github_user()` never calls `gh`; the project value wins over the global one."""
         mod = self.module()
@@ -9291,6 +9429,101 @@ class AccountTest(FxBase):
         p = subprocess.run([sys.executable, "spy.py", FX, "close", "5"], cwd=self.dir, env=base,
                            capture_output=True, text=True, timeout=30)
         self.assertEqual((p.returncode, p.stdout.splitlines()[-1]), (0, "parent None"), p.stdout + p.stderr)
+
+    def test_a_repository_on_github_com_with_gh_signed_in_only_elsewhere(self):
+        """`gh api` goes to the only host gh is signed in to, `gh pr` to the remote's: fx names the host for both."""
+        self.remote("https://github.com/acme/app.git")
+        for env in ({}, {"GH_TOKEN": "exported"}):
+            with self.subTest(env=env):
+                self.patch_state(checkout_host="github.com", signed_in=["acme.ghe.com"], call_hosts=[], calls=[])
+                self.fx("close", "5", env=env)
+                self.assertEqual({host for _, host in self.st()["call_hosts"]}, {"github.com"})
+        self.patch_state(signed_in=["github.com", "acme.ghe.com"], call_hosts=[], calls=[])
+        self.fx("close", "5")
+        self.assertEqual({host for _, host in self.st()["call_hosts"]}, {"github.com"})
+
+    def test_a_timeout_while_looking_up_the_fallback_keeps_the_first_error(self):
+        mod = _load_fx_module("fx_fallback_timeout")
+        self.patch_state(**account_state())
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.dir)
+        real = mod.run
+
+        def run(cmd, **kw):
+            if cmd[1:3] == ["auth", "token"]:
+                return subprocess.CompletedProcess(cmd, 124, "", "gh auth token... timed out after 120s")
+            return real(cmd, **kw)
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.account_env(), clear=True), mock.patch.object(mod, "GH", FAKE),                 mock.patch.object(mod, "run", side_effect=run), contextlib.redirect_stderr(err),                 self.assertRaisesRegex(mod.FxError, "Not Found|Could not resolve"):
+            mod.repo()
+        self.assertIn("gh auth token timed out for account 'acme'", err.getvalue())
+
+    def test_only_fx_own_timeouts_are_reported_as_timeouts(self):
+        """A program that ends with 124 and says "timed out after" by itself still gets its command named."""
+        mod = _load_fx_module("fx_timeouts")
+        with self.assertRaisesRegex(mod.FxError, r"^sh -c .*\.\.\. failed: proxy timed out after 3s"):
+            mod.run(["sh", "-c", "echo proxy timed out after 3s >&2; exit 124"])
+        slow = mod.run([sys.executable, "-c", "import time; time.sleep(9)"], check=False, timeout=0.2)
+        with self.assertRaisesRegex(mod.FxError, r"^[^\n]*\.\.\. timed out after 0\.2s$"):
+            mod.check_run(slow, True)
+
+    def test_a_board_fallback_needs_write_access(self):
+        self.board()
+        for access in ("read", "write"):
+            with self.subTest(access=access):
+                data = account_state(active_repos=("acme/app",))
+                data["accounts"]["acme"]["board_access"] = access
+                self.patch_state(**data)
+                p = self.fx("sync", "5", ok=None, env={"GH_REPO": "acme/app"})
+                if access == "write":
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertIn("using gh account 'acme'", p.stderr)
+                else:
+                    self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                    self.assertNotIn("using gh account", p.stderr)
+                    self.assertIn("gh account 'acme' can only read the board", p.stderr)
+                    self.assertIn("not visible to gh account", p.stderr)
+
+    def test_an_account_whose_repo_does_not_match_is_named(self):
+        """An old remote URL whose name now belongs to another repository: the account is skipped, and fx says so."""
+        self.remote("https://github.com/acme/old.git")
+        for ident, code in ((1, 0), (99, 3)):  # renamed: the same id under both names
+            with self.subTest(ident=ident):
+                self.patch_state(**account_state(), checkout_repo="acme/old",
+                                 repo_rows={"acme/old": {"id": ident, "full_name": "acme/app"}})
+                p = self.fx("close", "5", ok=None)
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                self.assertEqual("using gh account 'acme'" in p.stderr, not code, p.stderr)
+                self.assertEqual("gh account 'acme' was not used: acme/old and acme/app are not shown to be the same "
+                                 "repository" in p.stderr, bool(code), p.stderr)
+
+    def test_access_errors_behind_a_prefix(self):
+        """gh's merge and checks commands put their own words before GitHub's error."""
+        mod = _load_fx_module("fx_access_prefix")
+        denied = lambda err: mod._access_denied(subprocess.CompletedProcess([], 1, "", err))
+        for err in ("HTTP 404: Not Found (https://api.github.com/x)", "gh: Not Found (HTTP 404)",
+                    "failed to merge pull request: HTTP 403: Resource not accessible by integration",
+                    "failed to run merge: HTTP 404: Not Found (https://api.github.com/graphql)",
+                    "error fetching checks: HTTP 403: Forbidden (https://api.github.com/x)",
+                    "failed to fetch checks: GraphQL: Could not resolve to a Repository with the name 'a/b'. (repository)"):
+            with self.subTest(err=err):
+                self.assertTrue(denied(err))
+        for err in ("failed to merge pull request: HTTP 405: not mergeable", "HTTP 502: Bad Gateway",
+                    "GraphQL: Could not resolve to a PullRequest with the number of 7. (repository.pullRequest)",
+                    "could not find pull request diff: HTTP 406: too large", "no checks reported on the 'x' branch"):
+            with self.subTest(err=err):
+                self.assertFalse(denied(err))
+
+    def test_a_bracket_in_an_ssh_user_name_is_no_known_host(self):
+        """git decodes the user name first: with `%5Bforge.example%5D` as the user it connects to forge.example."""
+        mod = _load_fx_module("fx_bracket_host")
+        address = "ssh://{}@github.com/acme/app".format
+        for user in ("%5Bforge.example%5D", "%5bforge.example%5d", "a%5Bb"):
+            with self.subTest(user=user):
+                self.assertIsNone(mod._remote_identity(address(user)))
+        self.assertEqual(mod._remote_identity(address("a%40b")), ("github.com", "acme/app"))
 
     def test_the_fallback_account_brings_no_gh_host_to_git(self):
         mod = _load_fx_module("fx_fallback_env")
@@ -9662,6 +9895,13 @@ class AccountTest(FxBase):
         self.assertEqual(self.token_calls(), [["auth", "token", "--user", "board-owner", "--hostname", "github.com"]])
         self.assertEqual([login for c, login in self.st()["call_accounts"]
                           if any("createProjectV2Field" in arg for arg in c)], ["board-owner"])
+        data["accounts"]["board-owner"]["board_access"] = "read"
+        data["accounts"]["acme"]["boards"] = []
+        self.patch_state(**dict(data, lane_options=None, call_accounts=[]))
+        p = self.fx("board-setup", "--project", "3", "--owner", "board-owner", ok=None, env={"GH_REPO": "acme/app"})
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("gh account 'board-owner' can only read the board", p.stderr)
+        self.assertFalse([c for c, _ in self.st()["call_accounts"] if any("createProjectV2Field" in arg for arg in c)])
 
     def test_fetch_gets_token_and_keeps_git_env(self):
         """Git's credential helper receives the selected token alongside the fetch safeguards."""
@@ -9897,20 +10137,64 @@ class SuggestTest(FxBase):
              "    if: contains(toJSON(github.event.pull_request.draft), 'false')\n",
              {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": True,
               "ready": False, "push_all": False, "sure": True}),
-            ("double negation is unclear not a guard",
+            ("double negation is draft-only, not a guard",
              "on: pull_request\njobs:\n  t:\n"
              "    if: ${{ !(github.event.pull_request.draft == false) }}\n",
-             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": True,
+             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": False, "draft_only": True,
               "ready": False, "push_all": False, "sure": True}),
-            ("draft-only condition is unclear not a guard",
+            ("draft-only condition is clear, and not a guard",
              "on: pull_request\njobs:\n  t:\n"
              "    if: github.event.pull_request.draft == true\n",
+             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": False, "draft_only": True,
+              "ready": False, "push_all": False, "sure": True}),
+            ("a draft-only job beside one that runs on drafts too",
+             "on: pull_request\njobs:\n  t:\n    if: github.event.pull_request.draft\n  u:\n    runs-on: x\n",
              {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": True,
+              "ready": False, "push_all": False, "sure": True}),
+            ("a draft-only step can tell the other jobs to skip",
+             "on: pull_request\njobs:\n  t:\n    steps:\n      - run: echo skip=1 >> $GITHUB_OUTPUT\n"
+             "        if: github.event.pull_request.draft == true\n",
+             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": True,
+              "ready": False, "push_all": False, "sure": True}),
+            ("a guard beside a draft-only job is still a guard",
+             "on: pull_request\njobs:\n  t:\n    if: github.event.pull_request.draft\n"
+             "  u:\n    if: '!github.event.pull_request.draft'\n",
+             {"name": "", "pull_request": True, "draft_guard": True, "draft_unclear": False,
+              "ready": False, "push_all": False, "sure": True}),
+            ("a condition that is true for every PR",
+             "on: pull_request\njobs:\n  t:\n"
+             "    if: github.event.pull_request.draft == true || github.event.pull_request.draft == false\n",
+             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": True,
+              "ready": False, "push_all": False, "sure": True}),
+            ("only `if` of a job or a step is a condition",
+             "on:\n  pull_request:\nenv:\n  if: github.event.pull_request.draft == false\njobs:\n  t:\n"
+             "    env:\n      if: github.event.pull_request.draft == false\n    steps:\n    - uses: a/b@v1\n"
+             "      with:\n        if: github.event.pull_request.draft == false\n    outputs:\n"
+             "      if: contains(github.event.pull_request.draft, 'x')\n",
+             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": False,
+              "ready": False, "push_all": False, "sure": True}),
+            ("a step of a list at its key's own indent",
+             "on: pull_request\njobs:\n  t:\n    steps:\n    - uses: a/b@v1\n      with:\n        x: y\n"
+             "    - run: make\n      if: github.event.pull_request.draft == false\n",
+             {"name": "", "pull_request": True, "draft_guard": True, "draft_unclear": False,
+              "ready": False, "push_all": False, "sure": True}),
+            ("types that no new commit starts",
+             "on:\n  pull_request:\n    types: [closed]\n  pull_request_target:\n    types: [labeled]\n",
+             {"name": "", "pull_request": False, "draft_guard": False, "draft_unclear": False,
+              "ready": False, "push_all": False, "sure": True}),
+            ("closed beside opened", "on:\n  pull_request:\n    types: [opened, closed]\n",
+             {"name": "", "pull_request": True, "draft_guard": False, "draft_unclear": False,
+              "ready": False, "push_all": False, "sure": True}),
+            ("a branch filter that lets every branch in", "on:\n  push:\n    branches: ['**']\n",
+             {"name": "", "pull_request": False, "draft_guard": False, "draft_unclear": False,
+              "ready": False, "push_all": True, "sure": True}),
+            ("every branch but some", "on:\n  push:\n    branches: ['**', '!wave/**']\n",
+             {"name": "", "pull_request": False, "draft_guard": False, "draft_unclear": False,
               "ready": False, "push_all": False, "sure": True}),
         ]
         for label, text, want in cases:
             with self.subTest(label):
-                self.assertEqual(wf_facts(text), want)
+                self.assertEqual(wf_facts(text), {"draft_only": False, **want})
 
     def test_draft_guard_without_ready(self):
         """guard `github.event.pull_request.draft != true`, `== false` and `!github.event.pull_request.draft` →
@@ -9962,6 +10246,13 @@ class SuggestTest(FxBase):
         self.assertTrue(lines[3].startswith("- .github/workflows/weird.yml: "), lines[3])
         self.assertIn("could not read", lines[3])
         self.assertIn(" — ", lines[3])
+
+    def test_workflows_with_nothing_to_suggest(self):
+        self.wf("closed.yml", "on:\n  pull_request:\n    types: [closed]\njobs:\n  t:\n    runs-on: x\n")
+        self.wf("drafts.yml", "on: pull_request\njobs:\n  t:\n    if: github.event.pull_request.draft\n")
+        self.assertEqual(self.fx("settings", "suggest").stdout.strip(), "suggest: nothing")
+        self.wf("all.yml", "on:\n  push:\n    branches: ['**']\n")
+        self.assertIn("all.yml: add a branches filter to push", self.fx("settings", "suggest").stdout)
 
     def test_push_without_branches(self):
         """runs on every `push` with no branch filter → suggests adding one; workflows are read from `origin/<default>`
@@ -10221,7 +10512,7 @@ class WaveTest(FxBase):
                 mock.patch.object(self.mod, "default_ref", return_value=None), \
                 mock.patch.object(self.mod, "integration_default", return_value=None), \
                 mock.patch.object(self.mod, "all_sidecars", return_value=[]), \
-                mock.patch.object(self.mod, "issue_states", return_value={}), \
+                mock.patch.object(self.mod, "issue_facts", return_value={}), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.mod.cmd_ready(ns), 0)
 
@@ -10360,11 +10651,15 @@ class WaveTest(FxBase):
         self.mark(4, head)
         self.patch_state(thread_post_fail=422)
         p = self.fx("pr", "2", "4", ok=None)
+        self.assertEqual((p.returncode, self.st()["threads"]), (3, []), p.stdout + p.stderr)
+        self.patch_state(thread_post_fail=False, file_post_fail=422, pr_create_exists=True,
+                         pr_heads={"77": "plan/invoices"})
+        p = self.fx("pr", "2", "4", ok=None)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         self.assertIn("Outside the diff", p.stderr)
         self.assertIn("fx pr", p.stderr)
         self.assertEqual(len(self.st()["threads"]), 1)
-        self.patch_state(thread_post_fail=False, pr_create_exists=True, pr_heads={"77": "plan/invoices"})
+        self.patch_state(file_post_fail=False)
         self.fx("pr", "2", "4")
         self.fx("pr", "2", "4")
         s = self.st()
@@ -10374,6 +10669,35 @@ class WaveTest(FxBase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("review", p.stdout)
         self.assertIn("2 unresolved", p.stdout)
+
+    def test_carried_findings_post_once_after_a_reorder_or_an_edited_comment(self):
+        """A carried finding is known by its content: not by its place in the marker, nor by where the tag is (#140)."""
+        head = self.pr_setup("plan/invoices")
+        one = {"path": "work.py", "line": 1, "severity": "major", "title": "One"}
+        two = {"path": "outside.py", "line": 40, "severity": "minor", "title": "Two"}
+        self.mark(2, head, [one, two])
+        self.mark(4, head)
+        self.fx("pr", "2", "4")
+        self.patch_state(pr_create_exists=True, pr_heads={"77": "plan/invoices"})
+        titles = lambda: sorted(t["comments"]["nodes"][0]["body"].split("\n")[0] for t in self.st()["threads"])
+        before = titles()
+        self.assertEqual(len(before), 2)
+        self.mark(2, head, [two, one])
+        self.fx("pr", "2", "4")
+        self.assertEqual(titles(), before)
+        threads = self.st()["threads"]
+        for t in threads:  # someone added a line; an older fx wrote the finding's place into the tag
+            first = t["comments"]["nodes"][0]
+            first["body"] = re.sub(r"(fx:carried 2/)", r"\g<1>1/", first["body"]) + "\n\nnoted"
+        self.patch_state(threads=threads)
+        self.fx("pr", "2", "4")
+        self.assertEqual(titles(), before)
+        # The same finding on another task, or a second identical one, is still its own thread.
+        self.mark(4, head, [one])
+        self.mark(2, head, [two, one, one])
+        self.fx("pr", "2", "4")
+        self.fx("pr", "2", "4")
+        self.assertEqual(len(titles()), 4)
 
     def check_pr_for_later_plan(self, plan):
         branch = "plan/invoices-2"
@@ -11093,6 +11417,42 @@ class LocalCheckTest(FxBase):
         finally:
             self.dir = root
 
+    def test_old_tracked_gitignore_stays_as_it_is(self):
+        """A committed .factory/.gitignore without runs/ isn't edited: the second check would refuse the edit (#140)."""
+        self.commit(".factory/.gitignore", "routing.json\n")
+        for _ in range(2):
+            p = self.local()
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(self.git("status", "--porcelain", "--", ".factory").stdout, "")
+
+    def test_dirty_checkout_refusal_names_the_files(self):
+        """The refusal says which tracked files changed (#140)."""
+        for i in range(5):
+            self.commit(f"many/{i}.txt", "a\n")
+        self.write("many/0.txt", "b\n")
+        self.assertIn("tracked files changed (many/0.txt)", self.local().stderr)
+        for i in range(5):
+            self.write(f"many/{i}.txt", "b\n")
+        self.assertIn("tracked files changed (many/0.txt, many/1.txt, many/2.txt +2 more)", self.local().stderr)
+
+    def test_brief_local_says_why_the_task_is_unknown(self):
+        """An uncommitted sidecar isn't in the task worktree: the error names the file and the cure (#140)."""
+        issue = str(BriefTest._publish(self)["T1"])
+        side = self.plan.replace(".md", ".fx.json")
+        tree = os.path.join(self.dir, "..", os.path.basename(self.dir) + "-task")
+        self.addCleanup(shutil.rmtree, tree, True)
+        self.git("worktree", "add", "-q", "-b", "task/other", tree)
+        self.assertFalse(os.path.exists(os.path.join(tree, side)))
+        args = ("--role", "review", "--local", "--cd", tree)
+        p = self.fx("brief", issue, *args, ok=None)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn(f"#{issue} is not a factory task in {os.path.realpath(tree)}", p.stderr)
+        self.assertIn(f"{side} in {os.path.realpath(self.dir)} names it", p.stderr)
+        self.assertIn("commit", p.stderr)
+        p = self.fx("brief", "4040", *args, ok=None)
+        self.assertIn("#4040 is not a factory task in", p.stderr)
+        self.assertNotIn("names it", p.stderr)
+
     def test_marker_ignore_precedes_bookkeeping(self):
         """A saved marker is ignored even when routing fails, while a form refusal touches no ignore file."""
         self.write(".factory/routing.json", "{broken")
@@ -11340,7 +11700,7 @@ class SnapshotTest(FxBase):
                 self.assertEqual(["--allow-escape-sequences" in c for c in calls], [False] if old else [False, True])
 
     def test_review_files(self):
-        """names, keys, head commit; review writes pr<PR>.diff and pr<PR>.json."""
+        """A review snapshot is the diff, and the title, body and file names as JSON; nothing else."""
         diff = "diff --git a/src/a.py b/src/a.py\n+x = 1\n"
         self._seed_pr(pr=77, diff=diff)
         snap_dir = os.path.join(self.dir, "snap-rev")
@@ -11610,6 +11970,68 @@ class SnapshotTest(FxBase):
         ctx4 = json.load(open(os.path.join(d4, "qa77.context.json"), encoding="utf-8"))
         self.assertIsNone(ctx4["scope"]["failed"])
         self.assertEqual(ctx4["failed_checks"], [])
+
+    def failed_qa(self, sha, names, ok=None, **kw):
+        """Post a QA run on `sha` where `names` failed."""
+        self.write("qa.json", json.dumps({"summary": "s", "env": "local", "sha": sha, "checks": [
+            {"name": n, "kind": "e2e", "status": "fail", "evidence": "e"} for n in names]}))
+        return self.fx("qa-post", "77", "qa.json", ok=ok)
+
+    def qa_context(self):
+        self.fx("snapshot", "77", "--for", "qa", "--dir", os.path.join(self.dir, "ctx"))
+        return json.load(open(os.path.join(self.dir, "ctx", "qa77.context.json"), encoding="utf-8"))
+
+    def test_failed_checks_from_a_qa_run_many_commits_back(self):
+        first = "aaa11110000000"
+        self._seed_pr(head=first)
+        self.failed_qa(first, ["login", "pay"])
+        later = [f"{i:02d}bb2222000000" for i in range(30)]
+        self.patch_state(head=later[-1], commits=[{"oid": c, "messageHeadline": "x"} for c in [first, *later]])
+        self.assertEqual(self.qa_context()["failed_checks"], ["login", "pay"])
+        self.qa_pass(later[20])  # a newer pass: nothing to run again
+        self.assertEqual(self.qa_context()["failed_checks"], [])
+
+    def test_failed_check_names_are_not_cut(self):
+        head = "aaa11110000000"
+        self._seed_pr(head=head)
+        long = ["start " + "x" * 200 + f" end {i}" for i in range(3)]
+        self.failed_qa(head, long)
+        self.patch_state(head="bbb22220000000", commits=[{"oid": c, "messageHeadline": "x"}
+                                                         for c in (head, "bbb22220000000")])
+        self.assertEqual(self.qa_context()["failed_checks"], long)
+        body = [c["body"] for c in self.st()["issue_comments"] if "fx-qa sha=" in c["body"]][-1]
+        self.assertLess(len(body), 65000)
+
+    def test_failed_checks_of_a_run_whose_comment_was_refused_are_unknown(self):
+        """Two runs on one commit, one failure each: the older report must not stand in for the second one."""
+        head = "aaa11110000000"
+        self._seed_pr(head=head)
+        self.failed_qa(head, ["old failure"])
+        s = self.st()
+        for x in s["statuses"] + s["issue_comments"]:
+            x["created_at"] = "2026-01-01T00:00:00Z"
+        json.dump(s, open(self.state, "w"))
+        self.patch_state(comment_post_fail=True)
+        self.assertEqual(self.failed_qa(head, ["new failure"]).returncode, 3)
+        self.patch_state(comment_post_fail=False, head="bbb22220000000",
+                         commits=[{"oid": c, "messageHeadline": "x"} for c in (head, "bbb22220000000")])
+        self.assertIsNone(self.qa_context()["failed_checks"])
+        self.patch_state(head=head)
+        self.failed_qa(head, ["new failure"])
+        self.patch_state(head="bbb22220000000")
+        self.assertEqual(self.qa_context()["failed_checks"], ["new failure"])
+
+    def test_qa_snapshot_has_the_issues_a_pr_only_refers_to(self):
+        for n in (5, 6, 8):
+            self._plain(n)
+        self.patch_state(diffs={"77": "+data"}, files=[{"filename": "src/a.py"}], pr_numbers=[9], closing=[6],
+                         pr_body="## Tasks\n- Closes #6\n- Refs #5\n- Refs #9\n- Refs #6\n- Refs #404\n- Refs #410\n\nSee #8. xRefs #8\n",
+                         deleted_issues=[410])
+        got = self.qa_context()["issues"]  # 9 is a pull request, 404 doesn't exist, 410 was deleted
+        self.assertEqual([(i["number"], i.get("refs_only", False)) for i in got], [(6, False), (5, True)])
+        self.patch_state(issue_get_fail=[5])
+        p = self.fx("snapshot", "77", "--for", "qa", "--dir", os.path.join(self.dir, "bad"), ok=None)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
 
     def test_failed_checks_across_lanes_and_without_map(self):
         """Through real `fx qa-post` + next-commit snapshot: lane full, unlaned, and no qa-map list prior failed checks;
@@ -12211,6 +12633,22 @@ class DraftTest(FxBase):
         self.assertEqual(self.ready_calls(), [])
         self.assertTrue(self.st()["draft"])
 
+    def test_ready_pr_stops_when_the_linked_issues_cannot_be_read(self):
+        """The budget lives on the linked issues: unread links must not look like a PR without a lane (#140)."""
+        self.clean_draft(closing_fail=True)
+        p = self.fx("next", "77")
+        self.assertIn("lane: not read (cannot read PR #77 links", p.stdout)
+        p = self.fx("ready-pr", "77", ok=None)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("cannot read PR #77 links", p.stderr)
+        self.assertEqual(self.ready_calls(), [])
+        self.assertTrue(self.st()["draft"])
+        self._plain(12, labels=["factory", "lane:quick"])
+        self.patch_state(closing_fail=False, closing=[12], comments_fail=True)  # the lane's own status comment
+        p = self.fx("ready-pr", "77", ok=None)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertEqual(self.ready_calls(), [])
+
     def test_ready_pr_undo(self):
         """Undo invokes gh pr ready --undo and succeeds even for a PR already in draft."""
         self.clean_draft()
@@ -12501,11 +12939,15 @@ class CiReadyTest(FxBase):
         shown = [{"name": "report", "bucket": bucket, "workflow": "CI", "event": "pull_request",
                   "startedAt": f"2026-01-01T00:00:0{i}Z"} for i, bucket in enumerate(("fail", "pass"))]
         job = "https://github.com/acme/app/actions/runs/7/job/70"
-        for url, code in (("https://github.com/acme/app/runs/1", 1), (None, 1), ("https://reports.example/1", 1),
-                          ("https://github.com/acme/app/actions/runs/7", 1), (job, 0), (job + "?pr=77", 0)):
-            with self.subTest(url=url):
+        # a job's check run has the job's own id; one posted by hand can link to the job's page, but not take its id
+        for url, ident, code in (("https://github.com/acme/app/runs/1", 70, 1), (None, 70, 1),
+                                 ("https://reports.example/1", 70, 1),
+                                 ("https://github.com/acme/app/actions/runs/7", 70, 1), (job, 70, 0),
+                                 (job + "?pr=77", 70, 0), (job, 71, 1), (job, None, 1)):
+            with self.subTest(url=url, ident=ident):
                 rows = [{"id": i, "name": "report", "status": "completed", "conclusion": c, "details_url": url,
-                         "app": {"slug": "github-actions", "id": 15368}} for i, c in enumerate(("failure", "success"))]
+                         "app": {"slug": "github-actions", "id": 15368}}
+                        for i, c in ((ident, "failure"), (99, "success"))]
                 self.patch_state(files=[{"filename": "docs/a.md"}], checks=shown, check_runs=rows)
                 p = self.fx("gate", "77", "--no-status", ok=None)
                 self.assertEqual(p.returncode, code, p.stdout + p.stderr)
@@ -13591,7 +14033,7 @@ class LandTest(FxBase):
                    "    time.sleep(0.02)\nraise SystemExit(1)\n")
         os.chmod(os.path.join(self.dir, hook), 0o700)
         try:
-            p = self.fx("land", "5", env={"FX_PUSH_TIMEOUT": "1.0"}, ok=None)
+            p = self.fx("land", "5", env={"FX_PUSH_TIMEOUT": "3.0"}, ok=None)
             self.assertTrue(os.path.exists(started), p.stdout + p.stderr)
             self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
             self.assertIn("fx land 5", p.stderr)
@@ -13675,7 +14117,7 @@ class LandTest(FxBase):
         try:
             self.approve()
             retry_started = time.time()
-            p = self.fx("land", "5", env={"FX_PUSH_TIMEOUT": "1.0"}, ok=None)
+            p = self.fx("land", "5", env={"FX_PUSH_TIMEOUT": "3.0"}, ok=None)
             self.assertTrue(os.path.exists(started), p.stdout + p.stderr)
             self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
             self.assertIn("fx land 5", p.stderr)
@@ -14612,7 +15054,7 @@ class LandTest(FxBase):
         cwd = os.getcwd()
         try:
             os.chdir(self.dir)
-            self.assertTrue(mod._has_config_pre_push_hook())
+            self.assertTrue(mod._config_pre_push_hooks())
         finally:
             os.chdir(cwd)
         self.write("config-pre-push", "#!/bin/sh\nsleep 30\n")
@@ -14673,7 +15115,9 @@ class LandTest(FxBase):
                     self.send_response(403)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
-                elif mode[0] == "empty":
+                elif mode[0] in ("empty", "slow_empty"):
+                    if mode[0] == "slow_empty":
+                        time.sleep(1)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-git-receive-pack-result")
                     self.send_header("Content-Length", "0")
@@ -14719,6 +15163,146 @@ class LandTest(FxBase):
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         self.assertIn("uncertain", p.stderr)
         self.assertTrue(os.path.isfile(self.journal))
+
+        # 6. The same line from a process the hook left running, after the hook ended and before the answer (#140)
+        mode[0] = "slow_empty"
+        noisy = "noisy-hooks/pre-push"
+        self.write(noisy, "#!/bin/sh\necho 'hook says hello' >&2\n(sleep 0.4; echo 'error: RPC failed; HTTP 403 "
+                   "curl 22 The requested URL returned error: 403' >&2) &\n")
+        for kind in ("file", "config"):
+            with self.subTest(hook=kind):
+                os.unlink(self.journal)
+                if kind == "config":
+                    self.git("config", "--unset", "core.hooksPath")
+                    self.git("config", "hook.left over.event", "pre-push")
+                    self.git("config", "hook.left over.command", os.path.join(self.dir, noisy))
+                self.approve()
+                p = self.fx("land", "5", ok=None)
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn("uncertain", p.stderr)
+                self.assertTrue(os.path.isfile(self.journal))
+
+    def test_config_hooks_run_with_the_users_own_environment(self):
+        """Hooks set in the config never see the token fx chose, and run once, before the file hook (#140)."""
+        mod = _load_fx_module("fx_config_hook_env")
+        log = os.path.join(self.dir, "hooks.log")
+        self.change()
+        self.write("cfg-hook", f"#!/bin/sh\necho \"$1 token=${{GH_TOKEN-none}} count=${{GIT_CONFIG_COUNT-none}}\" >> {log}\n"
+                   f"cat >> {log}\necho \"said by $1\" >&2\n")
+        os.chmod(os.path.join(self.dir, "cfg-hook"), 0o755)
+        self.git("config", "hook.my policy.event", "pre-push")
+        self.git("config", "hook.my policy.command", os.path.join(self.dir, "cfg-hook") + " config")
+        # git runs this one itself, in the middle of the fetch and the push, where the token must be in its environment
+        self.git("config", "hook.refs.event", "reference-transaction")
+        self.git("config", "hook.refs.command", f"echo ${{GH_TOKEN-none}} >> {log}.refs; cat > /dev/null; true")
+        self.git("config", "core.hooksPath", "hooks-dir")
+        self.write("hooks-dir/pre-push", f"#!/bin/sh\nexec {self.dir}/cfg-hook file\n")
+        os.chmod(os.path.join(self.dir, "hooks-dir/pre-push"), 0o755)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.dir)
+        url = self.git("remote", "get-url", "--push", "origin").stdout.strip()
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(mod, "gh_env", return_value={"GH_TOKEN": "fake-owner-token"}):
+            for key in (*mod.GH_TOKEN_KEYS, "GIT_CONFIG_COUNT"):
+                os.environ.pop(key, None)
+            mod._land_fetch("main")
+            p, refused, ran = mod._land_git_push("main", self.base, self.head(), url)
+        self.assertEqual((p.returncode, refused, ran), (0, False, True), p.stderr)
+        seen = Path(log + ".refs").read_text().split() if os.path.exists(log + ".refs") else []
+        self.assertNotIn("fake-owner-token", seen)
+        update = f"{self.head()} {self.head()} refs/heads/main {self.base}\n"
+        self.assertEqual(Path(log).read_text(), "config token=none count=none\n" + update
+                         + "file token=none count=none\n" + update)
+        self.assertIn("said by config", p.stderr)
+        self.assertEqual(self.tip(), self.head())
+
+    def test_signal_at_any_moment_of_the_push_stops_it(self):
+        """A signal between any two lines of the push stops git, restores the handlers and is raised (#140)."""
+        mod = _load_fx_module("fx_push_signal_lines")
+        code = mod._run_land_push.__code__
+        real_popen = subprocess.Popen
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        for at in range(200):
+            started, count = [], [0]
+
+            def popen(*args, **kwargs):
+                started.append(real_popen(*args, **kwargs))
+                return started[-1]
+
+            def lines(frame, event, arg):
+                if event == "line" and started and signal.getsignal(signal.SIGTERM) is not sentinel:
+                    count[0] += 1
+                    if count[0] == at + 1:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                return lines
+
+            sentinel = lambda s, f: None
+            signal.signal(signal.SIGTERM, sentinel)
+            error = None
+            with mock.patch.object(mod, "gh_env", return_value={}), \
+                    mock.patch.object(mod, "_lock_gh_account"), \
+                    mock.patch.object(mod.subprocess, "Popen", side_effect=popen):
+                sys.settrace(lambda frame, event, arg: lines if frame.f_code is code else None)
+                try:
+                    mod._run_land_push(["sleep", "30"], {}, 0.05, "timed out")
+                except mod._LandPushSignal as e:
+                    error = e
+                finally:
+                    sys.settrace(None)
+                    stopped = started[0].poll() is not None
+                    if not stopped:
+                        started[0].kill()
+                        started[0].wait()
+            self.assertTrue(stopped, f"git was left running by a signal at line event {at}")
+            self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+            if count[0] <= at:
+                break
+            self.assertIsNotNone(error, f"the signal at line event {at} was lost")
+        self.assertGreater(at, 5)
+
+    def test_the_conflict_check_uses_the_merge_rules_of_the_new_base(self):
+        """A rebase reads .gitattributes from the tree it applies to; the checkout may be older (#140)."""
+        self.change("docs/a.md", "base\nmine\n", "a #5")
+        mine, branch = self.head(), self.git("branch", "--show-current").stdout.strip()
+        self.git("checkout", "-q", "--detach", self.base)
+        self.write(".gitattributes", "*.md merge=union\n")
+        self.write("docs/a.md", "base\ntheirs\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "union")
+        base = self.head()
+        self.git("checkout", "-q", branch)
+        self.assertEqual(self.head(), mine)
+        mod = _load_fx_module("fx_land_attributes")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.dir)
+        self.assertEqual(mod._land_rebase_conflicts({"base": base, "head": mine}), [])
+        self.git("rebase", "-q", base)
+
+    def test_check_says_when_the_docs_rebase_would_conflict(self):
+        """--check replays the docs commits on the default branch and names the files that conflict (#140)."""
+        self.change("docs/a.md", "mine\n", "a #5")
+        self.change("docs/z.md", "z\n", "z #5")
+        self.advance("docs/a.md")
+        before = self.head()
+        p = self.fx("land", "5", "--check", ok=None)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("docs/a.md", p.stderr)
+        self.assertIn("would conflict", p.stderr)
+        self.assertIn("git rebase origin/main", p.stderr)
+        self.assertEqual((self.head(), self.git("status", "--porcelain", "-uno").stdout), (before, ""))
+        # A git that can't replay the commits: the preview says so and stays usable.
+        env = self.git_wrapper("if 'merge-tree' in args:\n    sys.exit(129)")
+        p = self.fx("land", "5", "--check", env=env)
+        self.assertIn("could not check it for conflicts", p.stdout)
+        # Later commits that undo the conflict still conflict in a rebase; a clean one stays clean.
+        self.git("reset", "-q", "--hard", self.base)
+        self.change("docs/new.md", "n\n", "n #5")
+        p = self.fx("land", "5", "--check")
+        self.assertIn("would be rebased", p.stdout)
+        self.assertNotIn("conflict", p.stdout + p.stderr)
 
     def test_minor4_local_path_origin_is_refused(self):
         """An origin configured directly as a local path or file:// URL is refused."""
@@ -15105,7 +15689,7 @@ class LandTest(FxBase):
 
                 # 3. Config hook with a space in its name -> 600s
                 self.git("config", "hook.my pre push.event", "pre-push")
-                self.assertTrue(mod._has_config_pre_push_hook())
+                self.assertTrue(mod._config_pre_push_hooks())
                 mod._land_git_push("main", self.base, self.head(), "git@github.com:acme/app.git")
                 self.assertEqual(seen[-1][0], 600.0)
                 self.assertIn("600s", seen[-1][1])

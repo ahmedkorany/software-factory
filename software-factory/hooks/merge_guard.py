@@ -4,8 +4,9 @@
 - Blocks every merge path except `fx merge` (which runs the review gate first).
 - Blocks every push that would land on the default branch (push_rule.py works out where a push goes).
 - Blocks resolving, hiding or deleting review comments by hand (use `fx reply`).
-- Turns any `fx reply ... --ignore` (owner waiver) into a permission prompt.
+- Turns any `fx reply ... --ignore` (owner waiver) into a permission prompt (fx_rule.py reads the fx calls).
 - Turns `fx settings set` into a permission prompt, unless it can read a key that can't loosen the gate.
+- Asks when an fx command gets its words from a variable it can't read. Text in a plain command asks nothing.
 - Asks the owner before `fx land` writes to the default branch.
 
 The whole command line is checked; mentioning fx elsewhere in it exempts nothing.
@@ -25,6 +26,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from factory_scope import Git, ScopeError, scope  # noqa: E402 — not in a try: without it the hook must fail, and so block
+from fx_rule import FX_VAR, FX_WORD, judge  # noqa: E402 — the same
 from push_rule import GIT_TOTAL, Unreadable, look, parts, read  # noqa: E402 — the same
 
 try:
@@ -201,30 +203,6 @@ if re.search(r"resolveReviewThread|minimizeComment|deletePullRequestReview", fla
     block("Factory policy: review threads are resolved only with `fx reply <pr> <thread> --fixed <sha>` "
           "(or `--ignore` with the owner's approval); comments are never deleted.")
 
-FX_WORD = r"(?:\bfx\b|\$\{FX\}|\$FX\b)"
-
-# the only settings that can't loosen the gate, written out literally (quoted as a whole is fine)
-HARMLESS = r"(?:ci\.draft_until_qa_pass|delivery\.mode|github\.user)"
-AFTER_SET = re.compile(r"""["']?\s+(?:--global\s+)*(["']?)""" + HARMLESS + r"""\1(?=\s|$|[)<>])""")
-SET_VERB = re.compile(r"(?<![\w-])set(?![\w-])")
-
-
-def loosening_settings():
-    """True when some `fx settings set` here doesn't name a harmless key: what the guard can't read, asks."""
-    fx = re.search(FX_WORD, flat)
-    ends = r"[;\n]|(?<!>)\|(?!&)|(?<![<>])&(?!>)"  # the & or | of a redirect (&> >| 2>&1 <&) ends nothing
-    for command in re.split(ends, flat[fx.end():]) if fx else ():
-        for args in re.split(r"\bsettings(?![\w.-])", command)[1:]:
-            verb = SET_VERB.search(args)
-            if verb:
-                if not (re.fullmatch(r"""(?:["'\s]|--global)*""", args[:verb.start()])
-                        and AFTER_SET.match(args, verb.end())):
-                    return True
-            elif SET_VERB.search(re.sub(r"""["'\\]""", "", args)):
-                return True
-    return False
-
-
 PLAIN_WORD = r"""(?:[A-Za-z0-9_./=:+-]|"[^"$`\\\r\n]*"|'[^'$`\\\r\n]*')+"""
 PLAIN_COMMAND = re.compile(PLAIN_WORD + r"(?:[ \t]+" + PLAIN_WORD + r")*")
 
@@ -232,7 +210,7 @@ PLAIN_COMMAND = re.compile(PLAIN_WORD + r"(?:[ \t]+" + PLAIN_WORD + r")*")
 def land_args(words):
     """Arguments after a literal fx path or the FX variable, including calls inside shell constructs."""
     for i, (word, verb) in enumerate(zip(words, words[1:])):
-        fx_var = word in ("$FX", "${FX}", '"$FX"', '"${FX}"')
+        fx_var = word in FX_VAR
         if (parts(word)[0].rsplit("/", 1)[-1] == "fx" or fx_var) and parts(verb)[0] == "land":
             yield i, words[i + 2:]
 
@@ -289,12 +267,19 @@ def land_prompt():
 land_reason, note = land_prompt()
 if land_reason:
     asks.append(land_reason)
-if re.search(FX_WORD + r".*\breply\b.*\s--ig", flat, re.S):
+reasons = judge(cmd)
+if "waiver" in reasons:
     asks.append("Waiving a review comment needs the owner's confirmation. Approve only if you agree this "
                 "finding should be ignored.")
-if loosening_settings():
+if "settings" in reasons:
     asks.append("This setting can loosen the gate (what needs no review or QA). Approve only if you want this "
                 "change.")
+if "land" in reasons and not land_reason:
+    asks.append("Landing needs the owner's confirmation. Run the command alone, with its words written out. "
+                "No PR will be opened.")
+if "unsure" in reasons:
+    asks.append("The guard can't read the words this fx command gets from a variable or another command. Approve "
+                "only if they don't waive a review comment, land an issue or loosen the gate; or write them out.")
 if asks:
     decide("ask", " ".join(asks), land_note=note if len(asks) == 1 else None)
 sys.exit(0)
